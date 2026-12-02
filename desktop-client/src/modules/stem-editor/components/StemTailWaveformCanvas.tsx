@@ -1,11 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Focus, Lock, Scissors, ZoomIn, ZoomOut } from 'lucide-react';
+import { motion, useReducedMotion } from 'framer-motion';
+import {
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
+  Focus,
+  Scissors,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import { buildAdaptiveMidiGrid } from '../../mastering-pro/sampler/engine/adaptiveMidiGrid';
 import type { WaveformPyramid } from '../../mastering-pro/sampler/workers/waveformPeaks.worker';
 import {
-  TimelineHorizontalScrollbar,
+  MAX_HORIZONTAL_ZOOM,
+  MIN_HORIZONTAL_ZOOM,
   clampHorizontalScrollNorm,
   computeAnchoredHorizontalZoom,
+  computeHorizontalThumbMetrics,
 } from '../../mastering-pro/sampler/components/TimelineHorizontalScrollbar';
 import {
   MIN_REMAINING_DURATION_SEC,
@@ -31,6 +43,8 @@ export interface StemTailWaveformCanvasProps {
   onCommitCutEndSec: (rawSec: number) => void;
   onSeekSec: (sec: number) => void;
 }
+
+const ZOOM_PRESETS = [1, 4, 16, 64] as const;
 
 function formatTimeShort(sec: number): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
@@ -59,7 +73,21 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
   onCommitCutEndSec,
   onSeekSec,
 }) => {
+  const prefersReducedMotion = useReducedMotion();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overviewTrackRef = useRef<HTMLDivElement | null>(null);
+  const overviewDragRef = useRef<{
+    mode: 'move' | 'left' | 'right' | 'scrub-seek';
+    startClientX: number;
+    startNormStart: number;
+    startNormEnd: number;
+    startProgress: number;
+    maxScrollNorm: number;
+    usableTrackFraction: number;
+    trackWidth: number;
+    trackLeft: number;
+  } | null>(null);
+
   const [zoom, setZoom] = useState<number>(1);
   const [scrollNorm, setScrollNorm] = useState<number>(0);
   const [isDraggingHandle, setIsDraggingHandle] = useState<boolean>(false);
@@ -95,7 +123,16 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
       const targetStart = Math.max(0, playheadSec - viewSpanSec * 0.15);
       setScrollNorm(clampHorizontalScrollNorm(targetStart / duration, zoom));
     }
-  }, [isPlaying, playheadSec, zoom, duration, viewStartSec, viewEndSec, viewSpanSec, isDraggingHandle]);
+  }, [
+    isPlaying,
+    playheadSec,
+    zoom,
+    duration,
+    viewStartSec,
+    viewEndSec,
+    viewSpanSec,
+    isDraggingHandle,
+  ]);
 
   const xToSec = (clientX: number, rect: DOMRect): number => {
     const norm = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
@@ -108,7 +145,7 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
     return Math.abs(clientX - handleX);
   };
 
-  // High-DPI Waveform Render
+  // High-DPI Oscilloscope Canvas Render (#000000 + #FFFFFF + #64D2FF + #FF453A)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -118,7 +155,7 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(320, rect.width);
-    const h = Math.max(220, rect.height);
+    const h = Math.max(240, rect.height);
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -126,35 +163,46 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    // 1. Studio Obsidian Backdrop
-    ctx.fillStyle = '#090A0F';
+    // 1. Pure Black Studio Stage + Dedicated 26px Ruler Band
+    const rulerH = 26;
+    ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, w, h);
 
-    const midY = h * 0.52;
-    const ampHalfH = h * 0.36;
-
-    // Subtle horizontal zero-axis & +/-50% reference guides
+    ctx.fillStyle = '#06080C';
+    ctx.fillRect(0, 0, w, rulerH);
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.09)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, midY);
-    ctx.lineTo(w, midY);
+    ctx.moveTo(0, rulerH + 0.5);
+    ctx.lineTo(w, rulerH + 0.5);
     ctx.stroke();
 
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
+    const waveTop = rulerH + 1;
+    const waveH = h - waveTop;
+    const midY = waveTop + waveH * 0.5;
+    const ampHalfH = waveH * 0.4;
+
+    // Horizontal Zero-Axis & +/-50% Guides
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
     ctx.beginPath();
-    ctx.moveTo(0, midY - ampHalfH * 0.5);
-    ctx.lineTo(w, midY - ampHalfH * 0.5);
-    ctx.moveTo(0, midY + ampHalfH * 0.5);
-    ctx.lineTo(w, midY + ampHalfH * 0.5);
+    ctx.moveTo(0, Math.round(midY) + 0.5);
+    ctx.lineTo(w, Math.round(midY) + 0.5);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.03)';
+    ctx.beginPath();
+    ctx.moveTo(0, Math.round(midY - ampHalfH * 0.5) + 0.5);
+    ctx.lineTo(w, Math.round(midY - ampHalfH * 0.5) + 0.5);
+    ctx.moveTo(0, Math.round(midY + ampHalfH * 0.5) + 0.5);
+    ctx.lineTo(w, Math.round(midY + ampHalfH * 0.5) + 0.5);
     ctx.stroke();
 
     if (!buffer || duration <= 0) {
-      ctx.fillStyle = 'rgba(161, 161, 170, 0.65)';
-      ctx.font = '13px Inter, system-ui, sans-serif';
+      ctx.fillStyle = '#98989F';
+      ctx.font = '500 13px -apple-system, BlinkMacSystemFont, Inter, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(
-        'Selecciona una canción y una pista arriba para visualizar su forma de onda y recortar el final',
+        'Selecciona una canción y una pista en la barra superior para editar el final',
         w / 2,
         midY + 4
       );
@@ -182,69 +230,69 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
         const x = Math.round(secToX(gl.sec)) + 0.5;
         if (x < -1 || x > w + 1) continue;
         if (gl.level === 'bar') {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.26)';
-          ctx.lineWidth = 1.25;
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+          ctx.lineWidth = 1;
         } else if (gl.level === 'beat') {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
           ctx.lineWidth = 1;
         } else {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.055)';
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.03)';
           ctx.lineWidth = 1;
         }
         ctx.beginPath();
-        ctx.moveTo(x, 20);
-        ctx.lineTo(x, h - 18);
+        ctx.moveTo(x, gl.isDownbeat ? 16 : waveTop);
+        ctx.lineTo(x, h);
         ctx.stroke();
 
-        if (gl.isDownbeat && gl.barNum !== undefined && x - lastBarX >= 34 && x < w - 24) {
-          ctx.fillStyle = 'rgba(228, 228, 231, 0.72)';
-          ctx.font = 'bold 9.5px monospace';
-          ctx.fillText(`C${gl.barNum}`, x + 4, h - 6);
+        if (gl.isDownbeat && gl.barNum !== undefined && x - lastBarX >= 36 && x < w - 24) {
+          ctx.fillStyle = '#98989F';
+          ctx.font = '500 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.fillText(`C${gl.barNum}`, x + 4, 16);
           lastBarX = x;
         }
       }
       ctx.lineWidth = 1;
     }
 
-    // 3. Song Sections Top Strip
+    // 3. Song Sections in Light Blue (#64D2FF) inside Top Ruler
     if (sections && sections.length > 0) {
       for (const secItem of sections) {
         const sx = secToX(secItem.time);
         if (sx < -40 || sx > w + 10) continue;
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.35)';
-        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = 'rgba(100, 210, 255, 0.35)';
+        ctx.setLineDash([3, 3]);
         ctx.beginPath();
         ctx.moveTo(sx, 0);
         ctx.lineTo(sx, h);
         ctx.stroke();
         ctx.setLineDash([]);
 
-        if (sx >= -4 && sx < w - 30) {
+        if (sx >= -2 && sx < w - 36) {
           const label = secItem.name.slice(0, 14);
-          const pillW = Math.min(92, Math.max(32, label.length * 6.5 + 12));
-          ctx.fillStyle = 'rgba(245, 158, 11, 0.16)';
-          ctx.fillRect(Math.max(2, sx + 3), 3, pillW, 15);
-          ctx.fillStyle = '#FCD34D';
-          ctx.font = 'bold 9px monospace';
-          ctx.fillText(label, Math.max(6, sx + 8), 13.5);
+          const pillW = Math.min(96, Math.max(32, label.length * 6.5 + 12));
+          ctx.fillStyle = 'rgba(100, 210, 255, 0.14)';
+          ctx.fillRect(Math.max(2, sx + 3), 4, pillW, 17);
+          ctx.fillStyle = '#64D2FF';
+          ctx.font = '600 10px -apple-system, BlinkMacSystemFont, Inter, sans-serif';
+          ctx.fillText(label, Math.max(6, sx + 8), 16);
         }
       }
     }
 
-    // Chords overlay (subtle, only if spaced well)
+    // Chords overlay (crisp neutral white at low alpha)
     if (chords && chords.length > 0) {
       let lastChordX = -999;
       for (const ch of chords) {
         const cx = secToX(ch.time);
-        if (cx < 0 || cx > w - 24 || cx - lastChordX < 38) continue;
-        ctx.fillStyle = 'rgba(56, 189, 248, 0.55)';
-        ctx.font = 'bold 9px monospace';
-        ctx.fillText(ch.chord, cx + 3, 28);
+        if (cx < 0 || cx > w - 24 || cx - lastChordX < 42) continue;
+        ctx.fillStyle = 'rgba(245, 245, 247, 0.55)';
+        ctx.font = '500 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillText(ch.chord, cx + 4, waveTop + 14);
         lastChordX = cx;
       }
     }
 
-    // 4. Waveform Rendering (Kept Left vs Discarded Tail Right)
+    // 4. Dual-Layer Studio Oscilloscope Waveform (Light Blue halo + White core vs Attenuated Red tail)
     const sr = buffer.sampleRate;
     const startSample = Math.max(0, Math.floor(viewStartSec * sr));
     const endSample = Math.min(buffer.length, Math.ceil(viewEndSec * sr));
@@ -299,48 +347,56 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
       const botY = midY - mn * ampHalfH;
       const barH = Math.max(1.2, botY - topY);
 
-      const isDiscarded = x > cutX;
-      ctx.fillStyle = isDiscarded
-        ? 'rgba(244, 63, 94, 0.25)'
-        : 'rgba(226, 232, 240, 0.84)';
-      ctx.fillRect(x, topY, 1, barH);
+      if (x > cutX) {
+        ctx.fillStyle = 'rgba(255, 69, 58, 0.28)';
+        ctx.fillRect(x, topY, 1, barH);
+      } else {
+        // Light-blue outer peak halo + pure white body
+        ctx.fillStyle = 'rgba(100, 210, 255, 0.28)';
+        ctx.fillRect(x, topY, 1, barH);
+        const coreTop = midY - mx * ampHalfH * 0.78;
+        const coreBot = midY - mn * ampHalfH * 0.78;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
+        ctx.fillRect(x, coreTop, 1, Math.max(1, coreBot - coreTop));
+      }
     }
 
-    // 5. Discarded Tail Shaded Overlay [cutEndSec .. viewEndSec]
+    // 5. Discarded Tail Wash & Clean Architectural Red Boundary
     const clampedCutX = Math.max(0, Math.min(w, cutX));
     if (cutEndSec < duration - 0.002 && cutX < w) {
       const overlayStartX = Math.max(0, cutX);
-      ctx.fillStyle = 'rgba(244, 63, 94, 0.14)';
-      ctx.fillRect(overlayStartX, 0, w - overlayStartX, h);
+      ctx.fillStyle = 'rgba(255, 69, 58, 0.08)';
+      ctx.fillRect(overlayStartX, waveTop, w - overlayStartX, waveH);
 
-      // Subtle diagonal warning hatch on the discarded tail
       ctx.save();
       ctx.beginPath();
-      ctx.rect(overlayStartX, 0, w - overlayStartX, h);
+      ctx.rect(overlayStartX, waveTop, w - overlayStartX, waveH);
       ctx.clip();
-      ctx.strokeStyle = 'rgba(244, 63, 94, 0.14)';
+      ctx.strokeStyle = 'rgba(255, 69, 58, 0.12)';
       ctx.lineWidth = 1;
-      for (let hx = overlayStartX - h; hx < w + h; hx += 18) {
+      for (let hx = overlayStartX - waveH; hx < w + waveH; hx += 20) {
         ctx.beginPath();
         ctx.moveTo(hx, h);
-        ctx.lineTo(hx + h, 0);
+        ctx.lineTo(hx + waveH, waveTop);
         ctx.stroke();
       }
       ctx.restore();
 
       const removedSec = Math.max(0, duration - cutEndSec);
-      const tailText = `COLA DESCARTADA: -${removedSec.toFixed(2)}s`;
+      const tailText = `Descartado -${removedSec.toFixed(2)} s`;
       const availTailW = w - overlayStartX;
-      if (availTailW > 118) {
-        ctx.fillStyle = 'rgba(15, 10, 14, 0.85)';
-        ctx.fillRect(overlayStartX + 10, h - 26, Math.min(182, availTailW - 20), 18);
-        ctx.fillStyle = '#FDA4AF';
-        ctx.font = 'bold 9.5px monospace';
-        ctx.fillText(tailText, overlayStartX + 16, h - 13.5);
+      if (availTailW > 132) {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.88)';
+        ctx.fillRect(overlayStartX + 12, h - 28, Math.min(148, availTailW - 24), 20);
+        ctx.strokeStyle = 'rgba(255, 69, 58, 0.36)';
+        ctx.strokeRect(overlayStartX + 12, h - 28, Math.min(148, availTailW - 24), 20);
+        ctx.fillStyle = '#FF453A';
+        ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillText(tailText, overlayStartX + 19, h - 14.5);
       }
     }
 
-    // 6. Visual Fade-Out Curve Envelope
+    // 6. Live Fade-Out Curve Envelope in Light Blue (#64D2FF)
     const fadeOutSec = Math.max(0, fadeOutMs / 1000);
     if (fadeOutSec > 0.002) {
       const fadeStartSec = Math.max(0, cutEndSec - fadeOutSec);
@@ -350,11 +406,10 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
         const visFx0 = Math.max(0, fx0);
         const visFx1 = Math.min(w, fx1);
 
-        // Filled subtle cyan envelope region
-        ctx.fillStyle = 'rgba(34, 211, 238, 0.12)';
+        ctx.fillStyle = 'rgba(100, 210, 255, 0.13)';
         ctx.beginPath();
         ctx.moveTo(visFx0, midY);
-        const steps = Math.max(16, Math.round(visFx1 - visFx0));
+        const steps = Math.max(20, Math.round(visFx1 - visFx0));
         for (let s = 0; s <= steps; s++) {
           const px = visFx0 + (s / steps) * (visFx1 - visFx0);
           const p01 = (px - fx0) / Math.max(1, fx1 - fx0);
@@ -365,8 +420,7 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
         ctx.closePath();
         ctx.fill();
 
-        // Envelope stroke
-        ctx.strokeStyle = '#22D3EE';
+        ctx.strokeStyle = '#64D2FF';
         ctx.lineWidth = 2;
         ctx.beginPath();
         for (let s = 0; s <= steps; s++) {
@@ -378,62 +432,78 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
           else ctx.lineTo(px, py);
         }
         ctx.stroke();
+
+        // Fade-Out start node dot
+        if (fx0 >= 0 && fx0 <= w) {
+          ctx.fillStyle = '#64D2FF';
+          ctx.beginPath();
+          ctx.arc(fx0, midY - ampHalfH, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
         ctx.lineWidth = 1;
       }
     }
 
-    // 7. Fixed 0:00 Start Lock Indicator
+    // 7. Fixed 0:00 Anchor Line (Light Blue)
     if (viewStartSec < 0.05) {
       const zeroX = Math.max(0, secToX(0));
-      ctx.strokeStyle = 'rgba(16, 185, 129, 0.75)';
+      ctx.strokeStyle = 'rgba(100, 210, 255, 0.72)';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(zeroX + 1, 0);
+      ctx.moveTo(zeroX + 1, waveTop);
       ctx.lineTo(zeroX + 1, h);
       ctx.stroke();
 
-      ctx.fillStyle = 'rgba(6, 78, 59, 0.9)';
-      ctx.fillRect(zeroX + 5, h - 25, 86, 17);
-      ctx.fillStyle = '#6EE7B7';
-      ctx.font = 'bold 9px monospace';
-      ctx.fillText('🔒 0:00 FIJO', zeroX + 10, h - 13);
+      ctx.fillStyle = 'rgba(6, 8, 12, 0.92)';
+      ctx.fillRect(zeroX + 6, h - 26, 62, 18);
+      ctx.strokeStyle = 'rgba(100, 210, 255, 0.35)';
       ctx.lineWidth = 1;
+      ctx.strokeRect(zeroX + 6, h - 26, 62, 18);
+      ctx.fillStyle = '#64D2FF';
+      ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillText('0:00 fijo', zeroX + 12, h - 13.5);
     }
 
-    // 8. Draggable Cut End Handle ("✂ FIN")
+    // 8. Draggable Surgical Red Blade (cutEndSec)
     if (cutX >= -8 && cutX <= w + 8) {
       const drawCutX = Math.max(1, Math.min(w - 1, clampedCutX));
-      ctx.strokeStyle = isDraggingHandle || hoveringHandle ? '#FB7185' : '#F43F5E';
+      ctx.strokeStyle = isDraggingHandle || hoveringHandle ? '#FF6961' : '#FF453A';
       ctx.lineWidth = isDraggingHandle || hoveringHandle ? 3 : 2;
       ctx.beginPath();
       ctx.moveTo(drawCutX, 0);
       ctx.lineTo(drawCutX, h);
       ctx.stroke();
 
-      // Top draggable Scissors Pill
-      const badgeW = 90;
+      // Machined Blade Grip Badge in Top Ruler
+      const badgeW = 92;
       const badgeX = Math.max(4, Math.min(w - badgeW - 4, drawCutX - badgeW / 2));
-      ctx.fillStyle = isDraggingHandle || hoveringHandle ? '#E11D48' : '#BE123C';
-      ctx.fillRect(badgeX, 4, badgeW, 20);
-      ctx.strokeStyle = '#FDA4AF';
+      ctx.fillStyle = isDraggingHandle || hoveringHandle ? '#FF3B30' : '#E02424';
+      ctx.fillRect(badgeX, 3, badgeW, 20);
+      ctx.strokeStyle = 'rgba(255, 138, 128, 0.6)';
       ctx.lineWidth = 1;
-      ctx.strokeRect(badgeX, 4, badgeW, 20);
+      ctx.strokeRect(badgeX, 3, badgeW, 20);
+
+      // Twin vertical grip ticks
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+      ctx.fillRect(badgeX + 6, 8, 1.5, 10);
+      ctx.fillRect(badgeX + 9.5, 8, 1.5, 10);
+
       ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 10px monospace';
-      ctx.fillText(`✂ ${formatTimeShort(cutEndSec)}`, badgeX + 7, 17.5);
+      ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillText(formatTimeShort(cutEndSec), badgeX + 16, 16.5);
     }
 
-    // 9. Playhead Cursor
+    // 9. Playhead Needle in Crisp Light Blue (#64D2FF)
     if (playheadSec >= viewStartSec && playheadSec <= viewEndSec) {
       const px = secToX(playheadSec);
-      ctx.strokeStyle = '#38BDF8';
+      ctx.strokeStyle = '#64D2FF';
       ctx.lineWidth = 1.75;
       ctx.beginPath();
       ctx.moveTo(px, 0);
       ctx.lineTo(px, h);
       ctx.stroke();
 
-      ctx.fillStyle = '#38BDF8';
+      ctx.fillStyle = '#64D2FF';
       ctx.beginPath();
       ctx.moveTo(px - 5, 0);
       ctx.lineTo(px + 5, 0);
@@ -444,12 +514,17 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
     }
 
     // 10. Hover Crosshair Guide
-    if (hoverSec !== null && !isDraggingHandle && hoverSec >= viewStartSec && hoverSec <= viewEndSec) {
+    if (
+      hoverSec !== null &&
+      !isDraggingHandle &&
+      hoverSec >= viewStartSec &&
+      hoverSec <= viewEndSec
+    ) {
       const hx = secToX(hoverSec);
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
       ctx.setLineDash([2, 3]);
       ctx.beginPath();
-      ctx.moveTo(hx, 0);
+      ctx.moveTo(hx, waveTop);
       ctx.lineTo(hx, h);
       ctx.stroke();
       ctx.setLineDash([]);
@@ -574,11 +649,118 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
     setScrollNorm(next.scrollNorm);
   };
 
-  // Lightweight overview minimap behind scrollbar
+  // Overview Navigator Rail Logic
+  const metrics = computeHorizontalThumbMetrics(duration, viewStartSec, zoom);
+  const canScroll = duration > 0 && zoom > 1.01;
+  const playheadPct =
+    duration > 0 ? Math.max(0, Math.min(100, (playheadSec / duration) * 100)) : 0;
+  const stepAmount = 0.18 / Math.max(1, zoom);
+  const currentStartNorm =
+    duration > 0 ? clampHorizontalScrollNorm(viewStartSec / duration, zoom) : 0;
+
+  const beginOverviewDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    mode: 'track' | 'move' | 'left' | 'right'
+  ) => {
+    if (duration <= 0 || !overviewTrackRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const rect = overviewTrackRef.current.getBoundingClientRect();
+    const trackW = Math.max(80, rect.width);
+
+    if (mode === 'track') {
+      const clickNorm = Math.max(0, Math.min(1, (e.clientX - rect.left) / trackW));
+      if (!canScroll) {
+        onSeekSec(Math.max(0, Math.min(cutEndSec, clickNorm * duration)));
+        overviewDragRef.current = {
+          mode: 'scrub-seek',
+          startClientX: e.clientX,
+          startNormStart: 0,
+          startNormEnd: 1,
+          startProgress: 0,
+          maxScrollNorm: 0,
+          usableTrackFraction: 0,
+          trackWidth: trackW,
+          trackLeft: rect.left,
+        };
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+      const halfSpanNorm = 0.5 / Math.max(1, zoom);
+      setScrollNorm(clampHorizontalScrollNorm(clickNorm - halfSpanNorm, zoom));
+      return;
+    }
+
+    const startNormStart = clampHorizontalScrollNorm(viewStartSec / duration, zoom);
+    const startNormEnd = Math.min(1, startNormStart + (viewEndSec - viewStartSec) / duration);
+    overviewDragRef.current = {
+      mode,
+      startClientX: e.clientX,
+      startNormStart,
+      startNormEnd,
+      startProgress: metrics.scrollProgress,
+      maxScrollNorm: metrics.maxScrollNorm,
+      usableTrackFraction: metrics.usableTrackFraction,
+      trackWidth: trackW,
+      trackLeft: rect.left,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const moveOverviewDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = overviewDragRef.current;
+    if (!drag || duration <= 0) return;
+    e.preventDefault();
+
+    if (drag.mode === 'scrub-seek') {
+      const norm = Math.max(0, Math.min(1, (e.clientX - drag.trackLeft) / drag.trackWidth));
+      onSeekSec(Math.max(0, Math.min(cutEndSec, norm * duration)));
+      return;
+    }
+
+    const deltaPx = e.clientX - drag.startClientX;
+    if (drag.mode === 'move') {
+      if (drag.maxScrollNorm <= 1e-6 || drag.usableTrackFraction <= 1e-6) return;
+      const usablePx = Math.max(12, drag.usableTrackFraction * drag.trackWidth);
+      const nextProg = Math.max(0, Math.min(1, drag.startProgress + deltaPx / usablePx));
+      setScrollNorm(clampHorizontalScrollNorm(nextProg * drag.maxScrollNorm, zoom));
+      return;
+    }
+
+    const minSpan = 1 / MAX_HORIZONTAL_ZOOM;
+    const deltaNorm = deltaPx / drag.trackWidth;
+    if (drag.mode === 'left') {
+      const nextStart = Math.max(0, Math.min(drag.startNormEnd - minSpan, drag.startNormStart + deltaNorm));
+      const nextSpan = Math.max(minSpan, drag.startNormEnd - nextStart);
+      const nextZoom = Math.max(MIN_HORIZONTAL_ZOOM, Math.min(MAX_HORIZONTAL_ZOOM, 1 / nextSpan));
+      setZoom(nextZoom);
+      setScrollNorm(clampHorizontalScrollNorm(nextStart, nextZoom));
+      return;
+    }
+
+    const nextEnd = Math.min(1, Math.max(drag.startNormStart + minSpan, drag.startNormEnd + deltaNorm));
+    const nextSpan = Math.max(minSpan, nextEnd - drag.startNormStart);
+    const nextZoom = Math.max(MIN_HORIZONTAL_ZOOM, Math.min(MAX_HORIZONTAL_ZOOM, 1 / nextSpan));
+    setZoom(nextZoom);
+    setScrollNorm(clampHorizontalScrollNorm(drag.startNormStart, nextZoom));
+  };
+
+  const endOverviewDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!overviewDragRef.current) return;
+    overviewDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
+
+  // Overview Minimap Bars (White kept vs Red tail)
   const overviewBars = useMemo(() => {
     if (!buffer || duration <= 0) return null;
     const ch0 = buffer.getChannelData(0);
-    const bars = 96;
+    const bars = 120;
     const step = Math.max(1, Math.floor(ch0.length / bars));
     const vals: number[] = [];
     for (let i = 0; i < bars; i++) {
@@ -589,18 +771,22 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
         const v = Math.abs(ch0[idx + j]);
         if (v > pk) pk = v;
       }
-      vals.push(Math.max(10, Math.min(95, Math.round(pk * 100))));
+      vals.push(Math.max(12, Math.min(92, Math.round(pk * 100))));
     }
     const cutPct = (cutEndSec / duration) * 100;
     return (
-      <div className="w-full h-full flex items-center gap-[1px] px-1 relative overflow-hidden">
+      <div className="w-full h-full flex items-center gap-[1px] px-1.5 relative overflow-hidden">
         {vals.map((hPct, i) => {
           const pct = ((i + 0.5) / bars) * 100;
           return (
             <div
               key={i}
-              className={`flex-1 rounded-xs ${pct > cutPct ? 'bg-rose-500/35' : 'bg-zinc-400/50'}`}
-              style={{ height: `${hPct}%` }}
+              className="flex-1 rounded-[1px]"
+              style={{
+                height: `${hPct}%`,
+                backgroundColor:
+                  pct > cutPct ? 'rgba(255, 69, 58, 0.45)' : 'rgba(255, 255, 255, 0.52)',
+              }}
             />
           );
         })}
@@ -608,76 +794,97 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
     );
   }, [buffer, duration, cutEndSec]);
 
+  const activeZoomPreset = useMemo(() => {
+    let best: number | null = null;
+    for (const preset of ZOOM_PRESETS) {
+      if (Math.abs(zoom - preset) < 0.35) best = preset;
+    }
+    return best;
+  }, [zoom]);
+
   return (
-    <div className="rounded-2xl border border-white/[0.08] bg-[#0D0F16] p-3.5 flex flex-col gap-2.5 shadow-xl">
-      {/* Canvas Header Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-        <div className="flex flex-wrap items-center gap-2 text-zinc-400">
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-semibold">
-            <Lock size={12} />
-            Inicio 0:00 Bloqueado · Tempo Intacto
-          </span>
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-300 font-semibold">
-            <Scissors size={12} />
-            Arrastra el marcador rojo o haz Shift+Clic para fijar el final
+    <div className="flex flex-col gap-3">
+      {/* Stage Header: Clean Guidance + Zoom Segmented Rail */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3 text-[13px] text-[var(--se-ink-secondary)]">
+          <span className="inline-flex items-center gap-1.5 text-[var(--se-ink)] font-medium">
+            <Scissors size={14} className="text-[var(--se-red)]" />
+            <span>Arrastra la cuchilla roja para definir el final o usa Shift + clic</span>
           </span>
           {hoverSec !== null && duration > 0 && (
-            <span className="font-mono text-xs text-zinc-400 tabular-nums">
-              Cursor: {formatTimeShort(hoverSec)}
+            <span className="se-tnum text-xs text-[var(--se-ice)]">
+              Cursor {formatTimeShort(hoverSec)}
             </span>
           )}
         </div>
 
-        {/* Zoom Controls */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={focusTailZoom}
             disabled={!buffer}
-            className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-200 font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40"
-            title="Enfocar con zoom exacto en el punto de recorte final"
+            className="se-btn se-btn-danger-outline px-3 h-8 text-xs"
+            title="Enfocar con zoom el punto de corte final"
           >
-            <Focus size={12} />
-            <span>Enfocar Final</span>
+            <Focus size={13} />
+            <span>Enfocar final</span>
           </button>
+
           <button
             type="button"
             onClick={() => applyZoomFactor(zoom / 1.5)}
             disabled={!buffer || zoom <= 1.05}
-            className="p-1.5 rounded-lg bg-[#161924] hover:bg-[#1F2433] border border-white/[0.08] text-zinc-300 cursor-pointer disabled:opacity-40"
+            className="se-btn se-btn-ghost w-8 h-8 p-0"
             title="Alejar zoom"
+            aria-label="Alejar zoom"
           >
             <ZoomOut size={13} />
           </button>
-          {[1, 4, 16, 64].map((preset) => (
-            <button
-              key={preset}
-              type="button"
-              disabled={!buffer}
-              onClick={() => applyZoomFactor(preset)}
-              className={`px-2 py-1 rounded-lg font-mono text-[10.5px] border cursor-pointer transition-colors disabled:opacity-40 ${
-                Math.abs(zoom - preset) < 0.35
-                  ? 'bg-sky-500/20 border-sky-400/50 text-sky-200 font-bold'
-                  : 'bg-[#161924] border-white/[0.08] text-zinc-400 hover:text-white'
-              }`}
-            >
-              {preset}x
-            </button>
-          ))}
+
+          <div className="se-segmented" role="group" aria-label="Niveles de zoom">
+            {ZOOM_PRESETS.map((preset) => {
+              const isActive = activeZoomPreset === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  disabled={!buffer}
+                  data-active={isActive}
+                  onClick={() => applyZoomFactor(preset)}
+                  className="se-segmented-btn se-tnum px-2.5 py-1 text-[11.5px]"
+                >
+                  {isActive && (
+                    <motion.span
+                      layoutId="se-canvas-zoom"
+                      className="se-segmented-pill"
+                      transition={
+                        prefersReducedMotion
+                          ? { duration: 0 }
+                          : { type: 'spring', stiffness: 460, damping: 34, mass: 0.75 }
+                      }
+                    />
+                  )}
+                  <span className="relative z-10">{preset}x</span>
+                </button>
+              );
+            })}
+          </div>
+
           <button
             type="button"
             onClick={() => applyZoomFactor(zoom * 1.5)}
             disabled={!buffer || zoom >= 63.5}
-            className="p-1.5 rounded-lg bg-[#161924] hover:bg-[#1F2433] border border-white/[0.08] text-zinc-300 cursor-pointer disabled:opacity-40"
+            className="se-btn se-btn-ghost w-8 h-8 p-0"
             title="Acercar zoom"
+            aria-label="Acercar zoom"
           >
             <ZoomIn size={13} />
           </button>
         </div>
       </div>
 
-      {/* Interactive High-DPI Waveform Canvas */}
-      <div className="relative w-full h-[250px] md:h-[290px] rounded-xl overflow-hidden border border-white/[0.08] bg-[#090A0F]">
+      {/* Pure Black High-DPI Waveform Oscilloscope */}
+      <div className="relative w-full h-[268px] md:h-[312px] rounded-xl overflow-hidden border border-[var(--se-hairline-strong)] bg-[#000000]">
         <canvas
           ref={canvasRef}
           onPointerDown={handlePointerDown}
@@ -694,23 +901,135 @@ export const StemTailWaveformCanvas: React.FC<StemTailWaveformCanvasProps> = ({
         />
       </div>
 
-      {/* Synchronized Minimap Horizontal Scrollbar */}
-      <TimelineHorizontalScrollbar
-        duration={duration}
-        zoom={zoom}
-        viewStartSec={viewStartSec}
-        viewEndSec={viewEndSec}
-        currentTimeSec={playheadSec}
-        onChangeScrollNorm={(nextNorm) => setScrollNorm(clampHorizontalScrollNorm(nextNorm, zoom))}
-        onChangeZoomAndScroll={(nextZoom, nextScroll) => {
-          setZoom(nextZoom);
-          setScrollNorm(clampHorizontalScrollNorm(nextScroll, nextZoom));
-        }}
-        onSeekToSec={(sec) => onSeekSec(Math.max(0, Math.min(cutEndSec, sec)))}
-        overviewContent={overviewBars}
-        accent="cyan"
-        trackHeightClass="h-8"
-      />
+      {/* Custom Apple Black + Light Blue Overview Navigator Rail */}
+      <div
+        className="flex items-center gap-1.5 select-none"
+        role="group"
+        aria-label="Navegador horizontal de la pista"
+      >
+        <button
+          type="button"
+          disabled={!canScroll}
+          onClick={() => setScrollNorm(0)}
+          className="se-btn se-btn-ghost w-7 h-7 p-0 rounded-lg"
+          title="Ir al inicio de la pista"
+        >
+          <ChevronsLeft size={13} />
+        </button>
+        <button
+          type="button"
+          disabled={!canScroll}
+          onClick={() => setScrollNorm(clampHorizontalScrollNorm(currentStartNorm - stepAmount, zoom))}
+          className="se-btn se-btn-ghost w-7 h-7 p-0 rounded-lg"
+          title="Desplazar a la izquierda"
+        >
+          <ChevronLeft size={13} />
+        </button>
+
+        <div
+          ref={overviewTrackRef}
+          onPointerDown={(e) => beginOverviewDrag(e, 'track')}
+          onPointerMove={moveOverviewDrag}
+          onPointerUp={endOverviewDrag}
+          onPointerCancel={endOverviewDrag}
+          onDoubleClick={(e) => {
+            if (duration <= 0 || !overviewTrackRef.current) return;
+            if (zoom > 1.1) {
+              setZoom(1);
+              setScrollNorm(0);
+            } else {
+              const rect = overviewTrackRef.current.getBoundingClientRect();
+              const clickNorm = Math.max(
+                0,
+                Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+              );
+              const next = computeAnchoredHorizontalZoom({
+                duration,
+                currentZoom: zoom,
+                currentScrollNorm: currentStartNorm,
+                nextZoomRaw: 4,
+                anchorNorm01: clickNorm,
+              });
+              setZoom(next.zoom);
+              setScrollNorm(next.scrollNorm);
+            }
+          }}
+          className="relative flex-1 h-8 rounded-lg overflow-hidden border border-[var(--se-hairline)] bg-[#050608] cursor-pointer"
+          title="Arrastra el visor azul claro para navegar o sus bordes para ajustar el zoom (doble clic 1x/4x)"
+        >
+          {overviewBars}
+
+          {duration > 0 && (
+            <div
+              style={{ left: `${playheadPct}%` }}
+              className="absolute top-0 bottom-0 w-[1.5px] bg-[var(--se-ice)] pointer-events-none z-10"
+            />
+          )}
+
+          <div
+            onPointerDown={(e) => beginOverviewDrag(e, 'move')}
+            onPointerMove={moveOverviewDrag}
+            onPointerUp={endOverviewDrag}
+            onPointerCancel={endOverviewDrag}
+            style={{
+              left: `${metrics.visualLeftPct}%`,
+              width: `${metrics.visualWidthPct}%`,
+              backgroundColor: 'rgba(100, 210, 255, 0.12)',
+              borderColor: 'rgba(100, 210, 255, 0.65)',
+            }}
+            className={`absolute top-0 bottom-0 border rounded-md flex items-center justify-between z-20 ${
+              canScroll ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+            }`}
+          >
+            <div
+              onPointerDown={(e) => beginOverviewDrag(e, 'left')}
+              onPointerMove={moveOverviewDrag}
+              onPointerUp={endOverviewDrag}
+              onPointerCancel={endOverviewDrag}
+              className="w-2 h-full cursor-ew-resize flex items-center justify-center shrink-0"
+              title="Ajustar zoom desde borde izquierdo"
+            >
+              <span className="w-[2px] h-3.5 rounded-full bg-[var(--se-ice)]" />
+            </div>
+
+            <div className="flex items-center gap-[2px] pointer-events-none opacity-80">
+              <span className="w-[1.5px] h-2.5 rounded-full bg-[var(--se-white)]" />
+              <span className="w-[1.5px] h-3.5 rounded-full bg-[var(--se-white)]" />
+              <span className="w-[1.5px] h-2.5 rounded-full bg-[var(--se-white)]" />
+            </div>
+
+            <div
+              onPointerDown={(e) => beginOverviewDrag(e, 'right')}
+              onPointerMove={moveOverviewDrag}
+              onPointerUp={endOverviewDrag}
+              onPointerCancel={endOverviewDrag}
+              className="w-2 h-full cursor-ew-resize flex items-center justify-center shrink-0"
+              title="Ajustar zoom desde borde derecho"
+            >
+              <span className="w-[2px] h-3.5 rounded-full bg-[var(--se-ice)]" />
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          disabled={!canScroll}
+          onClick={() => setScrollNorm(clampHorizontalScrollNorm(currentStartNorm + stepAmount, zoom))}
+          className="se-btn se-btn-ghost w-7 h-7 p-0 rounded-lg"
+          title="Desplazar a la derecha"
+        >
+          <ChevronRight size={13} />
+        </button>
+        <button
+          type="button"
+          disabled={!canScroll}
+          onClick={() => setScrollNorm(metrics.maxScrollNorm)}
+          className="se-btn se-btn-ghost w-7 h-7 p-0 rounded-lg"
+          title="Ir al final de la pista"
+        >
+          <ChevronsRight size={13} />
+        </button>
+      </div>
     </div>
   );
 };

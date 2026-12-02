@@ -1,0 +1,320 @@
+/* hallmark v2.0 · Apple Pro Audio Console · Pure Black + Light Blue + White + Red */
+
+.se-studio {
+  --se-bg: #000000;
+  --se-stage: #040507;
+  --se-well: #0e1015;
+  --se-well-hover: #161a22;
+  --se-well-active: #1e2430;
+  --se-hairline: rgba(255, 255, 255, 0.09);
+  --se-hairline-strong: rgba(255, 255, 255, 0.17);
+
+  --se-white: #ffffff;
+  --se-ink: #f5f5f7;
+  --se-ink-secondary: #98989f;
+  --se-ink-muted: #686870;
+
+  --se-ice: #64d2ff;
+  --se-ice-bright: #8ce0ff;
+  --se-ice-soft: rgba(100, 210, 255, 0.13);
+  --se-ice-border: rgba(100, 210, 255, 0.38);
+
+  --se-red: #ff453a;
+  --se-red-solid: #e02424;
+  --se-red-hover: #ff3b30;
+  --se-red-soft: rgba(255, 69, 58, 0.13);
+  --se-red-border: rgba(255, 69, 58, 0.42);
+
+  --se-font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter',
+    'Geist', system-ui, sans-serif;
+  --se-font-mono: 'SF Mono', 'Geist Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo,
+    monospace;
+  --se-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  background-color: var(--se-bg);
+  color: var(--se-ink);
+  font-family: var(--se-font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  letter-spacing: -0.012em;
+  overflow-x: clip;
+}
+
+.se-studio :where(button, select, input, a):focus-visible {
+  outline: 2px solid var(--se-ice);
+  outline-offset: 2px;
+  transition: none;
+}
+
+.se-tnum {
+  font-family: var(--se-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1, 'zero' 1;
+}
+
+.se-hairline-b {
+  border-bottom: 1px solid var(--se-hairline);
+}
+
+.se-hairline-t {
+  border-top: 1px solid var(--se-hairline);
+}
+
+.se-hairline-r {
+  border-right: 1px solid var(--se-hairline);
+}
+
+/* Custom Apple Anodized Select */
+.se-select {
+  appearance: none;
+  background-color: var(--se-well);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2398989F' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  border: 1px solid var(--se-hairline-strong);
+  border-radius: 10px;
+  color: var(--se-white);
+  font-family: var(--se-font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  height: 38px;
+  padding: 0 34px 0 12px;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--se-ease-out),
+    border-color 160ms var(--se-ease-out),
+    color 160ms var(--se-ease-out);
+}
+
+.se-select:hover:not(:disabled) {
+  background-color: var(--se-well-hover);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.se-select:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.se-select-compact {
+  height: 32px;
+  font-size: 12.5px;
+  padding: 0 30px 0 10px;
+  border-radius: 8px;
+}
+
+/* Tactile Apple Pro Controls */
+.se-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 160ms var(--se-ease-out),
+    border-color 160ms var(--se-ease-out),
+    color 160ms var(--se-ease-out),
+    opacity 160ms var(--se-ease-out),
+    transform 160ms var(--se-ease-out);
+}
+
+.se-btn:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.se-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.se-btn-white {
+  background-color: var(--se-white);
+  border: 1px solid var(--se-white);
+  color: #000000;
+  font-weight: 600;
+}
+
+.se-btn-white:hover:not(:disabled) {
+  background-color: #e8eaed;
+  border-color: #e8eaed;
+}
+
+.se-btn-red {
+  background-color: var(--se-red-solid);
+  border: 1px solid rgba(255, 105, 97, 0.45);
+  color: var(--se-white);
+  font-weight: 600;
+}
+
+.se-btn-red:hover:not(:disabled) {
+  background-color: var(--se-red-hover);
+  border-color: var(--se-red);
+}
+
+.se-btn-ice {
+  background-color: var(--se-ice-soft);
+  border: 1px solid var(--se-ice-border);
+  color: var(--se-ice);
+  font-weight: 500;
+}
+
+.se-btn-ice:hover:not(:disabled) {
+  background-color: rgba(100, 210, 255, 0.2);
+  border-color: var(--se-ice-bright);
+  color: var(--se-ice-bright);
+}
+
+.se-btn-ghost {
+  background-color: var(--se-well);
+  border: 1px solid var(--se-hairline);
+  color: var(--se-ink);
+}
+
+.se-btn-ghost:hover:not(:disabled) {
+  background-color: var(--se-well-hover);
+  border-color: var(--se-hairline-strong);
+  color: var(--se-white);
+}
+
+.se-btn-danger-outline {
+  background-color: var(--se-red-soft);
+  border: 1px solid var(--se-red-border);
+  color: var(--se-red);
+  font-weight: 500;
+}
+
+.se-btn-danger-outline:hover:not(:disabled) {
+  background-color: rgba(255, 69, 58, 0.21);
+  border-color: var(--se-red);
+  color: var(--se-white);
+}
+
+/* Unified Segmented Control Track */
+.se-segmented {
+  display: inline-flex;
+  align-items: center;
+  background-color: #090b0f;
+  border: 1px solid var(--se-hairline);
+  border-radius: 10px;
+  padding: 3px;
+  gap: 2px;
+}
+
+.se-segmented-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--se-ink-secondary);
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  transition: color 160ms var(--se-ease-out);
+  white-space: nowrap;
+}
+
+.se-segmented-btn:hover:not(:disabled) {
+  color: var(--se-white);
+}
+
+.se-segmented-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.se-segmented-btn[data-active='true'] {
+  color: var(--se-white);
+}
+
+.se-segmented-pill {
+  position: absolute;
+  inset: 0;
+  border-radius: 7px;
+  background-color: var(--se-well-active);
+  border: 1px solid var(--se-hairline-strong);
+  z-index: 0;
+}
+
+/* Custom Apple Pro Fader Slider */
+.se-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--se-hairline-strong);
+  cursor: pointer;
+}
+
+.se-slider:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.se-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--se-white);
+  border: 1px solid rgba(0, 0, 0, 0.35);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+  transition:
+    transform 160ms var(--se-ease-out),
+    background-color 160ms var(--se-ease-out);
+}
+
+.se-slider:hover:not(:disabled)::-webkit-slider-thumb,
+.se-slider:active:not(:disabled)::-webkit-slider-thumb {
+  transform: scale(1.14);
+  background: var(--se-ice);
+}
+
+.se-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--se-white);
+  border: 1px solid rgba(0, 0, 0, 0.35);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+  transition:
+    transform 160ms var(--se-ease-out),
+    background-color 160ms var(--se-ease-out);
+}
+
+/* Hardware-Accelerated Progress Bar (transform: scaleX only) */
+.se-progress-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background-color: var(--se-well-active);
+  overflow: hidden;
+}
+
+.se-progress-fill {
+  width: 100%;
+  height: 100%;
+  background-color: var(--se-ice);
+  transform-origin: left center;
+  transition: transform 180ms var(--se-ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .se-studio *,
+  .se-studio *::before,
+  .se-studio *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

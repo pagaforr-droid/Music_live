@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
   AlertTriangle,
   ArrowRight,
@@ -24,6 +25,7 @@ import {
   Undo2,
   Volume2,
 } from 'lucide-react';
+import '../styles/stemEditor.css';
 import WaveformPeaksWorker from '../../mastering-pro/sampler/workers/waveformPeaks.worker.ts?worker';
 import type { WaveformPyramid } from '../../mastering-pro/sampler/workers/waveformPeaks.worker';
 import {
@@ -62,13 +64,28 @@ interface EditorHistorySnapshot {
 }
 
 const FADE_PRESETS_MS = [
-  { label: '6 ms Anti-Clic', ms: 6 },
+  { label: '6 ms', ms: 6 },
   { label: '50 ms', ms: 50 },
   { label: '250 ms', ms: 250 },
   { label: '1 s', ms: 1000 },
   { label: '2.5 s', ms: 2500 },
   { label: '5 s', ms: 5000 },
+] as const;
+
+const OUTPUT_FORMAT_OPTIONS: Array<{ id: StemOutputFormat; label: string }> = [
+  { id: 'auto', label: 'Original' },
+  { id: 'wav', label: 'WAV 24' },
+  { id: 'mp3', label: 'MP3 320' },
 ];
+
+const NUDGE_STEPS = [
+  { label: '-1 s', delta: -1 },
+  { label: '-100 ms', delta: -0.1 },
+  { label: '-10 ms', delta: -0.01 },
+  { label: '+10 ms', delta: 0.01 },
+  { label: '+100 ms', delta: 0.1 },
+  { label: '+1 s', delta: 1 },
+] as const;
 
 function formatTimeDetailed(sec: number): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
@@ -79,9 +96,66 @@ function formatTimeDetailed(sec: number): string {
   return `${String(mins).padStart(2, '0')}:${String(whole).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
 }
 
+function splitTimeParts(sec: number): { main: string; ms: string } {
+  const formatted = formatTimeDetailed(sec);
+  const [main, ms] = formatted.split('.');
+  return { main: main || '00:00', ms: ms || '000' };
+}
+
+interface AppleSpringSwitchProps {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  disabled?: boolean;
+  label: string;
+}
+
+const AppleSpringSwitch: React.FC<AppleSpringSwitchProps> = ({
+  checked,
+  onChange,
+  disabled = false,
+  label,
+}) => {
+  const prefersReducedMotion = useReducedMotion();
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className="inline-flex items-center gap-2.5 text-[13px] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed bg-transparent border-0 p-0"
+    >
+      <span
+        className="relative inline-flex items-center w-9 h-5 rounded-full p-0.5 transition-colors duration-200"
+        style={{
+          backgroundColor: checked ? 'rgba(100, 210, 255, 0.25)' : 'var(--se-well-active)',
+          border: checked ? '1px solid var(--se-ice-border)' : '1px solid var(--se-hairline-strong)',
+        }}
+      >
+        <motion.span
+          className="w-3.5 h-3.5 rounded-full block"
+          animate={{ x: checked ? 16 : 0 }}
+          transition={
+            prefersReducedMotion
+              ? { duration: 0 }
+              : { type: 'spring', stiffness: 520, damping: 32, mass: 0.7 }
+          }
+          style={{
+            backgroundColor: checked ? 'var(--se-ice)' : 'var(--se-ink-secondary)',
+          }}
+        />
+      </span>
+      <span style={{ color: checked ? 'var(--se-white)' : 'var(--se-ink-secondary)' }}>
+        {label}
+      </span>
+    </button>
+  );
+};
+
 export const StemAudioEditorPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const prefersReducedMotion = useReducedMotion();
 
   const senderIdRef = useRef<string>(`stem_editor_${Math.random().toString(36).slice(2, 10)}`);
 
@@ -194,7 +268,6 @@ export const StemAudioEditorPage: React.FC = () => {
       playOffsetSecRef.current = 0;
       setPlayheadSec(0);
     } else if (audioCtxRef.current) {
-      // Preserve visual pause position safely inside [0, cutEndSec]
       setPlayheadSec((prev) => Math.max(0, Math.min(cutEndSecRef.current, prev)));
     }
   }, []);
@@ -328,7 +401,6 @@ export const StemAudioEditorPage: React.FC = () => {
         setPlayheadSec(0);
         playOffsetSecRef.current = 0;
 
-        // Compute multi-res peaks in background worker (cloning arrays so AudioBuffer stays intact!)
         if (peaksWorkerRef.current) {
           const jobId = ++peaksJobIdRef.current;
           const leftClone = new Float32Array(decoded.getChannelData(0));
@@ -541,8 +613,8 @@ export const StemAudioEditorPage: React.FC = () => {
     });
     setStatusMessage(
       detectedSilenceTailSec > 0.05
-        ? `✨ Silencio final detectado: se recortarán ${detectedSilenceTailSec.toFixed(2)}s de cola vacía.`
-        : '✨ No se encontró una cola larga de silencio al final; puedes ajustar el marcador manualmente.'
+        ? `Silencio final detectado: se recortarán ${detectedSilenceTailSec.toFixed(2)} s de cola vacía.`
+        : 'No se encontró una cola larga de silencio al final; ajusta la cuchilla manualmente.'
     );
   }, [sourceBuffer, resolveSnappedCut, pushSnapshot, fadeOutMs, fadeOutCurve, zeroCrossingSnap]);
 
@@ -565,7 +637,6 @@ export const StemAudioEditorPage: React.FC = () => {
       const gainNode = ctx.createGain();
       gainNode.gain.setValueAtTime(1.0, ctx.currentTime);
 
-      // Schedule exact Fade-Out envelope into the GainNode so the user hears the cut live
       const fadeSec = Math.max(0.004, Math.min(remainingPlaySec, fadeOutMs / 1000));
       const fadeStartSecAbs = targetCut - fadeSec;
       const now = ctx.currentTime;
@@ -593,7 +664,6 @@ export const StemAudioEditorPage: React.FC = () => {
       stemSourceNodeRef.current = src;
       stemGainNodeRef.current = gainNode;
 
-      // Companion Guide Track (Master / Drums) in sample-accurate sync
       if (listenWithMaster && masterGuideBuffer && offset < masterGuideBuffer.duration - 0.02) {
         const gSrc = ctx.createBufferSource();
         gSrc.buffer = masterGuideBuffer;
@@ -758,7 +828,7 @@ export const StemAudioEditorPage: React.FC = () => {
         )
       );
       setSaveSuccessInfo({
-        message: `Pista "${updated.name}" actualizada correctamente en la canción "${selectedSong.title}".`,
+        message: `Pista "${updated.name}" actualizada en "${selectedSong.title}".`,
         stemName: updated.name,
         newDurationSec: trimmedBuf.duration,
       });
@@ -805,7 +875,7 @@ export const StemAudioEditorPage: React.FC = () => {
       setSelectedStemId(created.id);
       setShowNewTrackModal(false);
       setSaveSuccessInfo({
-        message: `Nueva pista "${created.name}" agregada a la canción "${selectedSong.title}".`,
+        message: `Nueva pista "${created.name}" agregada a "${selectedSong.title}".`,
         stemName: created.name,
         newDurationSec: trimmedBuf.duration,
       });
@@ -841,7 +911,7 @@ export const StemAudioEditorPage: React.FC = () => {
         )
       );
       setSaveProgressPct(100);
-      setStatusMessage(`↺ Pista "${restored.name}" restaurada a su versión original.`);
+      setStatusMessage(`Pista "${restored.name}" restaurada a su versión original.`);
       setSaveSuccessInfo(null);
     } catch (err) {
       setStatusMessage(
@@ -862,7 +932,7 @@ export const StemAudioEditorPage: React.FC = () => {
       const encoded = await encodeBufferForStemFormat(trimmedBuf, fmt);
       const safeName = sanitizeDownloadBaseName(selectedStem.name, 'stem');
       triggerFileDownload(encoded.blob, `${safeName}_recortada.${encoded.extension}`);
-      setStatusMessage(`⬇ Descargado "${safeName}_recortada.${encoded.extension}".`);
+      setStatusMessage(`Descargado "${safeName}_recortada.${encoded.extension}".`);
     } catch (err) {
       setStatusMessage(
         err instanceof Error ? err.message : 'No se pudo exportar la copia local.'
@@ -927,386 +997,486 @@ export const StemAudioEditorPage: React.FC = () => {
     ).length;
   }, [selectedSong, cutEndSec]);
 
+  const playheadParts = splitTimeParts(playheadSec);
+  const springTransition = prefersReducedMotion
+    ? { duration: 0 }
+    : { type: 'spring' as const, stiffness: 460, damping: 34, mass: 0.75 };
+
   return (
-    <div className="min-h-full bg-[#090A0F] text-zinc-100 p-4 md:p-6 flex flex-col gap-4 select-none">
-      {/* Studio Page Header */}
-      <div className="rounded-2xl border border-white/[0.08] bg-[#10121B] p-4 flex flex-wrap items-center justify-between gap-4 shadow-lg">
-        <div className="flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-rose-500/25 to-sky-500/15 border border-rose-500/35 flex items-center justify-center text-rose-400 shrink-0">
-            <Scissors size={21} />
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-lg md:text-xl font-bold tracking-tight text-white">
-                Editor de Stems · Recorte Final
-              </h1>
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
-                <Lock size={10} />
-                Tempo 100% Intacto
-              </span>
+    <div className="se-studio min-h-full flex flex-col justify-between select-none">
+      {/* Top Unified Console Container */}
+      <div className="flex flex-col flex-1">
+        {/* Band 1: Header Bar */}
+        <header className="se-hairline-b px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            <div
+              className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
+              style={{
+                backgroundColor: 'var(--se-well)',
+                border: '1px solid var(--se-red-border)',
+                color: 'var(--se-red)',
+              }}
+            >
+              <Scissors size={18} />
             </div>
-            <p className="text-xs text-zinc-400 mt-0.5">
-              Elige cualquier canción y pista, recorta la cola final sin mover el inicio (`0:00`) ni alterar el BPM y actualiza la pista para armar tus canciones.
-            </p>
+            <div className="flex flex-col">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-[20px] font-semibold tracking-[-0.025em] text-[var(--se-white)]">
+                  Recorte final de pista
+                </h1>
+                <span
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11.5px] font-medium"
+                  style={{
+                    backgroundColor: 'var(--se-ice-soft)',
+                    border: '1px solid var(--se-ice-border)',
+                    color: 'var(--se-ice)',
+                  }}
+                >
+                  <Lock size={11} />
+                  <span>Tempo e inicio 0:00 intactos</span>
+                </span>
+              </div>
+              <p className="text-[13px] text-[var(--se-ink-secondary)] mt-0.5">
+                Ajusta el cierre de cualquier stem sin desplazar la mezcla ni modificar el BPM y actualiza la canción al instante.
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void loadCatalog(selectedSongId, selectedStemId)}
-            disabled={loadingCatalog || isSaving}
-            className="px-3 py-2 rounded-xl bg-[#171A26] hover:bg-[#1E2232] border border-white/[0.08] text-xs font-medium text-zinc-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-          >
-            <RefreshCw size={13} className={loadingCatalog ? 'animate-spin' : ''} />
-            <span>Actualizar Lista</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate('/editor')}
-            className="px-3.5 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-xs font-semibold text-sky-200 flex items-center gap-1.5 cursor-pointer"
-          >
-            <Music size={13} />
-            <span>Armar Canción (Prompter)</span>
-          </button>
-        </div>
-      </div>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => void loadCatalog(selectedSongId, selectedStemId)}
+              disabled={loadingCatalog || isSaving}
+              className="se-btn se-btn-ghost px-3.5 h-9 text-xs"
+            >
+              <RefreshCw size={13} className={loadingCatalog ? 'animate-spin' : ''} />
+              <span>Actualizar lista</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/editor')}
+              className="se-btn se-btn-ice px-3.5 h-9 text-xs"
+            >
+              <Music size={13} />
+              <span>Abrir en Prompter</span>
+            </button>
+          </div>
+        </header>
 
-      {/* Song & Stem Selector Row */}
-      <div className="rounded-2xl border border-white/[0.08] bg-[#10121B] p-4 grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-end">
-        <div className="lg:col-span-5 flex flex-col gap-1.5">
-          <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-            1. Canción / Proyecto
-          </label>
-          <select
-            value={selectedSongId}
-            onChange={(e) => {
-              const nextSong = songs.find((s) => s.id === e.target.value);
-              setSelectedSongId(e.target.value);
-              const firstStem =
-                nextSong?.stems.find((st) => !st.isMaster) || nextSong?.stems[0];
-              setSelectedStemId(firstStem?.id || '');
-            }}
-            disabled={loadingCatalog || isSaving}
-            className="w-full rounded-xl bg-[#161925] border border-white/[0.1] px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-rose-500/60"
-          >
-            {songs.length === 0 && <option value="">Cargando canciones...</option>}
-            {songs.map((song) => (
-              <option key={song.id} value={song.id}>
-                {song.title} ({song.stems.length} pistas)
-                {song.bpm ? ` · ${song.bpm} BPM` : ''}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="lg:col-span-5 flex flex-col gap-1.5">
-          <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-            2. Archivo / Pista (Stem) a Recortar
-          </label>
-          <select
-            value={selectedStemId}
-            onChange={(e) => setSelectedStemId(e.target.value)}
-            disabled={!selectedSong || selectedSong.stems.length === 0 || isSaving}
-            className="w-full rounded-xl bg-[#161925] border border-white/[0.1] px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-rose-500/60"
-          >
-            {!selectedSong || selectedSong.stems.length === 0 ? (
-              <option value="">Esta canción no tiene pistas de audio</option>
-            ) : (
-              selectedSong.stems.map((st) => (
-                <option key={st.id} value={st.id}>
-                  {st.isMaster ? '★ ' : ''}
-                  {st.name}
-                  {st.durationSeconds ? ` (${formatTimeDetailed(st.durationSeconds)})` : ''}
-                  {st.rawMetadata?.tail_trimmed ? ' · Recortada' : ''}
+        {/* Band 2: Flush Source Selector Strip */}
+        <section className="se-hairline-b px-6 py-3.5 bg-[var(--se-stage)] grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+          <div className="lg:col-span-5 flex flex-col gap-1.5">
+            <label
+              htmlFor="se-song-select"
+              className="text-[12.5px] font-medium text-[var(--se-ink-secondary)]"
+            >
+              Canción del proyecto
+            </label>
+            <select
+              id="se-song-select"
+              value={selectedSongId}
+              onChange={(e) => {
+                const nextSong = songs.find((s) => s.id === e.target.value);
+                setSelectedSongId(e.target.value);
+                const firstStem =
+                  nextSong?.stems.find((st) => !st.isMaster) || nextSong?.stems[0];
+                setSelectedStemId(firstStem?.id || '');
+              }}
+              disabled={loadingCatalog || isSaving}
+              className="se-select w-full"
+            >
+              {songs.length === 0 && <option value="">Cargando canciones...</option>}
+              {songs.map((song) => (
+                <option key={song.id} value={song.id}>
+                  {song.title} ({song.stems.length} pistas)
+                  {song.bpm ? ` — ${song.bpm} BPM` : ''}
                 </option>
-              ))
-            )}
-          </select>
-        </div>
+              ))}
+            </select>
+          </div>
 
-        <div className="lg:col-span-2 flex flex-wrap lg:justify-end gap-1.5 pb-1">
-          {selectedSong?.bpm ? (
-            <span className="px-2.5 py-1.5 rounded-xl bg-[#171A26] border border-white/[0.08] text-xs font-mono text-sky-300 font-bold">
-              {selectedSong.bpm} BPM
-            </span>
-          ) : null}
-          {selectedSong?.musicalKey ? (
-            <span className="px-2.5 py-1.5 rounded-xl bg-[#171A26] border border-white/[0.08] text-xs font-mono text-amber-300 font-bold">
-              {selectedSong.musicalKey}
-            </span>
-          ) : null}
-          {selectedStem ? (
-            <span className="px-2.5 py-1.5 rounded-xl bg-[#171A26] border border-white/[0.08] text-xs font-mono text-zinc-300 uppercase">
-              {resolveStemOutputFormat('auto', selectedStem)}
-            </span>
-          ) : null}
-        </div>
-      </div>
+          <div className="lg:col-span-5 flex flex-col gap-1.5">
+            <label
+              htmlFor="se-stem-select"
+              className="text-[12.5px] font-medium text-[var(--se-ink-secondary)]"
+            >
+              Pista de audio a recortar
+            </label>
+            <select
+              id="se-stem-select"
+              value={selectedStemId}
+              onChange={(e) => setSelectedStemId(e.target.value)}
+              disabled={!selectedSong || selectedSong.stems.length === 0 || isSaving}
+              className="se-select w-full"
+            >
+              {!selectedSong || selectedSong.stems.length === 0 ? (
+                <option value="">Esta canción no tiene pistas de audio</option>
+              ) : (
+                selectedSong.stems.map((st) => (
+                  <option key={st.id} value={st.id}>
+                    {st.isMaster ? '[Master] ' : ''}
+                    {st.name}
+                    {st.durationSeconds ? ` (${formatTimeDetailed(st.durationSeconds)})` : ''}
+                    {st.rawMetadata?.tail_trimmed ? ' [Recortada]' : ''}
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
 
-      {/* Audio Loading / Error Alert */}
-      {loadingAudio && (
-        <div className="rounded-2xl border border-sky-500/30 bg-sky-500/10 px-4 py-3 flex items-center gap-3 text-sm text-sky-200">
-          <Loader2 size={16} className="animate-spin shrink-0" />
-          <span>Descargando y decodificando forma de onda de "{selectedStem?.name}"...</span>
-        </div>
-      )}
-      {audioLoadError && (
-        <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 flex items-center gap-3 text-sm text-rose-200">
-          <AlertTriangle size={16} className="shrink-0" />
-          <span>{audioLoadError}</span>
-        </div>
-      )}
+          <div className="lg:col-span-2 flex flex-wrap lg:justify-end items-center gap-2 pb-0.5">
+            {selectedSong?.bpm ? (
+              <span
+                className="se-tnum px-2.5 py-1.5 rounded-lg text-xs font-semibold"
+                style={{
+                  backgroundColor: 'var(--se-ice-soft)',
+                  border: '1px solid var(--se-ice-border)',
+                  color: 'var(--se-ice)',
+                }}
+              >
+                {selectedSong.bpm} BPM
+              </span>
+            ) : null}
+            {selectedSong?.musicalKey ? (
+              <span
+                className="se-tnum px-2.5 py-1.5 rounded-lg text-xs font-semibold"
+                style={{
+                  backgroundColor: 'var(--se-well)',
+                  border: '1px solid var(--se-hairline-strong)',
+                  color: 'var(--se-white)',
+                }}
+              >
+                {selectedSong.musicalKey}
+              </span>
+            ) : null}
+            {selectedStem ? (
+              <span
+                className="se-tnum px-2.5 py-1.5 rounded-lg text-xs font-medium uppercase"
+                style={{
+                  backgroundColor: 'var(--se-well)',
+                  border: '1px solid var(--se-hairline)',
+                  color: 'var(--se-ink-secondary)',
+                }}
+              >
+                {resolveStemOutputFormat('auto', selectedStem)}
+              </span>
+            ) : null}
+          </div>
+        </section>
 
-      {/* Waveform Tail Editor Canvas */}
-      <StemTailWaveformCanvas
-        buffer={sourceBuffer}
-        pyramid={waveformPyramid}
-        cutEndSec={cutEndSec}
-        fadeOutMs={fadeOutMs}
-        fadeOutCurve={fadeOutCurve}
-        playheadSec={playheadSec}
-        isPlaying={isPlaying}
-        bpm={selectedSong?.bpm}
-        firstBeatOffset={selectedSong?.firstBeatOffset}
-        beatTimes={selectedSong?.beatTimes}
-        downbeats={selectedSong?.downbeats}
-        sections={selectedSong?.sections}
-        chords={selectedSong?.chords}
-        onPreviewCutEndSec={(sec) => {
-          if (dragStartCutRef.current === null) {
-            dragStartCutRef.current = cutEndSec;
-          }
-          handlePreviewCutSec(sec);
-        }}
-        onCommitCutEndSec={handleCommitCutSec}
-        onSeekSec={handleSeek}
-      />
-
-      {/* Transport + Precision Controls Grid */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        {/* Transport & Time Readout */}
-        <div className="xl:col-span-5 rounded-2xl border border-white/[0.08] bg-[#10121B] p-4 flex flex-col gap-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+        {/* Band 3: Cinema LCD Transport + Waveform Hero */}
+        <section className="flex flex-col flex-1">
+          {/* Transport & 3-Cell Cinema LCD Readout */}
+          <div className="se-hairline-b px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
                 onClick={handleTogglePlay}
                 disabled={!sourceBuffer || loadingAudio}
-                className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
-                title="Reproducir / Pausar (Espacio)"
+                className="se-btn se-btn-white px-4 h-9 text-xs"
+                title="Reproducir o pausar (Espacio)"
               >
-                {isPlaying ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
+                {isPlaying ? (
+                  <Pause size={14} fill="currentColor" />
+                ) : (
+                  <Play size={14} fill="currentColor" />
+                )}
                 <span>{isPlaying ? 'Pausar' : 'Escuchar'}</span>
               </button>
+
               <button
                 type="button"
                 onClick={() => stopPlayback(true)}
                 disabled={!sourceBuffer}
-                className="p-2 rounded-xl bg-[#171A26] hover:bg-[#1E2232] border border-white/[0.08] text-zinc-300 cursor-pointer disabled:opacity-40"
+                className="se-btn se-btn-ghost w-9 h-9 p-0"
                 title="Detener y volver a 0:00"
+                aria-label="Detener reproducción"
               >
-                <Square size={14} fill="currentColor" />
+                <Square size={13} fill="currentColor" />
               </button>
+
               <button
                 type="button"
                 onClick={handlePreviewEnding5s}
                 disabled={!sourceBuffer || loadingAudio}
-                className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-                title="Escuchar los últimos 5 segundos antes del corte final"
+                className="se-btn se-btn-ice px-3.5 h-9 text-xs"
+                title="Escuchar los últimos 5 segundos previos al corte final"
               >
-                <Headphones size={13} />
-                <span>Probar Final (-5s)</span>
+                <Headphones size={14} />
+                <span>Probar cierre (-5 s)</span>
               </button>
-            </div>
 
-            <div className="font-mono text-xs text-zinc-300 tabular-nums">
-              {formatTimeDetailed(playheadSec)} /{' '}
-              <span className="text-sky-300 font-bold">{formatTimeDetailed(cutEndSec)}</span>
-            </div>
-          </div>
+              <div className="hidden sm:block w-[1px] h-6 bg-[var(--se-hairline)] mx-1" />
 
-          {/* Companion Guide Track (Master/Drums) Toggle */}
-          <div className="rounded-xl border border-white/[0.06] bg-[#141723] p-2.5 flex flex-wrap items-center justify-between gap-2">
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={listenWithMaster}
-                onChange={(e) => setListenWithMaster(e.target.checked)}
-                disabled={!selectedSong || selectedSong.stems.length < 2}
-                className="accent-sky-400 w-3.5 h-3.5 cursor-pointer"
-              />
-              <span className="font-medium">
-                Escuchar junto con {masterGuideStemName || 'Master / Batería'}
-              </span>
-              {loadingMasterGuide && <Loader2 size={12} className="animate-spin text-sky-400" />}
-            </label>
-            {listenWithMaster && (
-              <div className="flex items-center gap-2 text-xs text-zinc-400">
-                <Volume2 size={13} />
-                <input
-                  type="range"
-                  min={10}
-                  max={100}
-                  value={masterGuideVolumePct}
-                  onChange={(e) => setMasterGuideVolumePct(Number(e.target.value))}
-                  className="w-20 accent-sky-400 cursor-pointer"
+              <div className="flex items-center gap-3">
+                <AppleSpringSwitch
+                  checked={listenWithMaster}
+                  onChange={setListenWithMaster}
+                  disabled={!selectedSong || selectedSong.stems.length < 2}
+                  label={
+                    masterGuideStemName
+                      ? `Guía ${masterGuideStemName}`
+                      : 'Guía Master'
+                  }
                 />
-                <span className="font-mono text-[11px] w-8 text-right">{masterGuideVolumePct}%</span>
+                {loadingMasterGuide && (
+                  <Loader2 size={13} className="animate-spin text-[var(--se-ice)]" />
+                )}
+                <AnimatePresence initial={false}>
+                  {listenWithMaster && (
+                    <motion.div
+                      initial={{ opacity: 0, x: -6 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={{ opacity: 0, x: -6 }}
+                      transition={springTransition}
+                      className="flex items-center gap-2 text-xs text-[var(--se-ink-secondary)]"
+                    >
+                      <Volume2 size={13} className="text-[var(--se-ice)]" />
+                      <input
+                        type="range"
+                        min={10}
+                        max={100}
+                        value={masterGuideVolumePct}
+                        onChange={(e) => setMasterGuideVolumePct(Number(e.target.value))}
+                        className="se-slider w-20"
+                        aria-label="Volumen de pista guía"
+                      />
+                      <span className="se-tnum text-[11.5px] w-9 text-right text-[var(--se-white)]">
+                        {masterGuideVolumePct}%
+                      </span>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
               </div>
+            </div>
+
+            {/* 3-Cell LCD Readout separated by crisp hairlines */}
+            <div className="flex items-center divide-x divide-[var(--se-hairline)]">
+              <div className="pr-5">
+                <div className="text-[11.5px] text-[var(--se-ink-secondary)]">Reproducción</div>
+                <div className="se-tnum text-[22px] font-semibold leading-tight text-[var(--se-white)] mt-0.5">
+                  {playheadParts.main}
+                  <span className="text-[15px] text-[var(--se-ice)]">.{playheadParts.ms}</span>
+                </div>
+              </div>
+
+              <div className="px-5">
+                <div className="text-[11.5px] text-[var(--se-ink-secondary)]">Punto final</div>
+                <div className="flex items-baseline gap-2 mt-0.5">
+                  <span className="se-tnum text-[22px] font-semibold leading-tight text-[var(--se-white)]">
+                    {formatTimeDetailed(cutEndSec)}
+                  </span>
+                  <span className="se-tnum text-[11.5px] text-[var(--se-ink-muted)]">
+                    / {formatTimeDetailed(originalDur)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="pl-5">
+                <div className="text-[11.5px] text-[var(--se-ink-secondary)]">Recorte</div>
+                <div
+                  className="se-tnum text-[22px] font-semibold leading-tight mt-0.5"
+                  style={{
+                    color:
+                      removedTailSec > 0.01 ? 'var(--se-red)' : 'var(--se-ink-muted)',
+                  }}
+                >
+                  -{removedTailSec.toFixed(2)} s
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Inline Audio Decode Status / Error Strip */}
+          <AnimatePresence>
+            {loadingAudio && (
+              <motion.div
+                initial={{ opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={springTransition}
+                className="se-hairline-b px-6 py-2.5 flex items-center gap-2.5 text-[13px]"
+                style={{
+                  backgroundColor: 'var(--se-ice-soft)',
+                  color: 'var(--se-ice)',
+                }}
+              >
+                <Loader2 size={15} className="animate-spin shrink-0" />
+                <span>Descargando y decodificando forma de onda de "{selectedStem?.name}"...</span>
+              </motion.div>
             )}
-          </div>
+            {audioLoadError && (
+              <motion.div
+                initial={{ opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={springTransition}
+                className="se-hairline-b px-6 py-2.5 flex items-center gap-2.5 text-[13px]"
+                style={{
+                  backgroundColor: 'var(--se-red-soft)',
+                  color: 'var(--se-red)',
+                }}
+              >
+                <AlertTriangle size={15} className="shrink-0" />
+                <span>{audioLoadError}</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
-          {/* Original vs Trimmed Readout */}
-          <div className="grid grid-cols-3 gap-2 text-center">
-            <div className="rounded-xl bg-[#141723] border border-white/[0.06] p-2">
-              <div className="text-[10px] uppercase tracking-wider text-zinc-500">Original</div>
-              <div className="font-mono text-xs font-bold text-zinc-300 mt-0.5 tabular-nums">
-                {formatTimeDetailed(originalDur)}
-              </div>
-            </div>
-            <div className="rounded-xl bg-[#141723] border border-sky-500/25 p-2">
-              <div className="text-[10px] uppercase tracking-wider text-sky-400">Nuevo Final</div>
-              <div className="font-mono text-xs font-bold text-white mt-0.5 tabular-nums">
-                {formatTimeDetailed(cutEndSec)}
-              </div>
-            </div>
-            <div className="rounded-xl bg-[#141723] border border-rose-500/25 p-2">
-              <div className="text-[10px] uppercase tracking-wider text-rose-400">Recortado</div>
-              <div className="font-mono text-xs font-bold text-rose-300 mt-0.5 tabular-nums">
-                -{removedTailSec.toFixed(2)}s
-              </div>
-            </div>
+          {/* Waveform Stage */}
+          <div className="px-6 py-5 bg-[var(--se-bg)] flex-1 flex flex-col justify-center">
+            <StemTailWaveformCanvas
+              buffer={sourceBuffer}
+              pyramid={waveformPyramid}
+              cutEndSec={cutEndSec}
+              fadeOutMs={fadeOutMs}
+              fadeOutCurve={fadeOutCurve}
+              playheadSec={playheadSec}
+              isPlaying={isPlaying}
+              bpm={selectedSong?.bpm}
+              firstBeatOffset={selectedSong?.firstBeatOffset}
+              beatTimes={selectedSong?.beatTimes}
+              downbeats={selectedSong?.downbeats}
+              sections={selectedSong?.sections}
+              chords={selectedSong?.chords}
+              onPreviewCutEndSec={(sec) => {
+                if (dragStartCutRef.current === null) {
+                  dragStartCutRef.current = cutEndSec;
+                }
+                handlePreviewCutSec(sec);
+              }}
+              onCommitCutEndSec={handleCommitCutSec}
+              onSeekSec={handleSeek}
+            />
           </div>
-        </div>
+        </section>
+      </div>
 
-        {/* Fine Cut Controls & Snap & Fade-Out */}
-        <div className="xl:col-span-7 rounded-2xl border border-white/[0.08] bg-[#10121B] p-4 flex flex-col gap-3.5">
-          {/* Nudge + Auto-Silence + Undo/Redo */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mr-1">
-                Ajustar Final:
+      {/* Band 4: 3-Column Precision Inspector & Commit Console */}
+      <footer className="bg-[var(--se-stage)]">
+        <div className="se-hairline-t grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-[var(--se-hairline)]">
+          {/* Column 1: Posición y cuantización */}
+          <div className="xl:col-span-4 p-6 flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[14px] font-medium text-[var(--se-white)]">
+                Posición de corte
               </span>
-              {[
-                { label: '-1s', delta: -1 },
-                { label: '-100ms', delta: -0.1 },
-                { label: '-10ms', delta: -0.01 },
-                { label: '+10ms', delta: 0.01 },
-                { label: '+100ms', delta: 0.1 },
-                { label: '+1s', delta: 1 },
-              ].map((btn) => (
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleUndo}
+                  disabled={pastHistory.length === 0}
+                  className="se-btn se-btn-ghost w-8 h-8 p-0 rounded-lg"
+                  title="Deshacer (Ctrl+Z)"
+                  aria-label="Deshacer"
+                >
+                  <Undo2 size={14} />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRedo}
+                  disabled={futureHistory.length === 0}
+                  className="se-btn se-btn-ghost w-8 h-8 p-0 rounded-lg"
+                  title="Rehacer (Ctrl+Y)"
+                  aria-label="Rehacer"
+                >
+                  <Redo2 size={14} />
+                </button>
+                <button
+                  type="button"
+                  disabled={!sourceBuffer || Math.abs(originalDur - cutEndSec) < 0.005}
+                  onClick={() =>
+                    sourceBuffer &&
+                    pushSnapshot({
+                      cutEndSec: sourceBuffer.duration,
+                      fadeOutMs,
+                      fadeOutCurve,
+                      zeroCrossingSnap,
+                    })
+                  }
+                  className="se-btn se-btn-ghost px-2.5 h-8 text-xs rounded-lg"
+                >
+                  Restablecer
+                </button>
+              </div>
+            </div>
+
+            {/* Unified Tactile Step Bar */}
+            <div className="grid grid-cols-6 rounded-xl overflow-hidden border border-[var(--se-hairline)] divide-x divide-[var(--se-hairline)] bg-[var(--se-well)]">
+              {NUDGE_STEPS.map((btn) => (
                 <button
                   key={btn.label}
                   type="button"
                   disabled={!sourceBuffer}
                   onClick={() => nudgeCutSec(btn.delta)}
-                  className="px-2 py-1 rounded-lg bg-[#161925] hover:bg-[#1E2232] border border-white/[0.08] text-[11px] font-mono text-zinc-200 cursor-pointer disabled:opacity-40"
+                  className="se-tnum py-2 text-[11.5px] font-medium text-[var(--se-ink)] hover:bg-[var(--se-well-hover)] hover:text-[var(--se-white)] active:bg-[var(--se-well-active)] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed border-0 bg-transparent"
                 >
                   {btn.label}
                 </button>
               ))}
-              <button
-                type="button"
-                disabled={!sourceBuffer || Math.abs(originalDur - cutEndSec) < 0.005}
-                onClick={() =>
-                  sourceBuffer &&
-                  pushSnapshot({
-                    cutEndSec: sourceBuffer.duration,
-                    fadeOutMs,
-                    fadeOutCurve,
-                    zeroCrossingSnap,
-                  })
-                }
-                className="px-2.5 py-1 rounded-lg bg-[#161925] hover:bg-[#1E2232] border border-white/[0.08] text-[11px] text-zinc-300 cursor-pointer disabled:opacity-40"
-              >
-                Restablecer 100%
-              </button>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
               <button
                 type="button"
                 onClick={handleAutoDetectSilence}
                 disabled={!sourceBuffer}
-                className="px-2.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-                title="Detectar automáticamente el silencio vacío al final de la pista"
+                className="se-btn se-btn-ice px-3 h-8 text-xs"
+                title="Detectar automáticamente la cola de silencio al final de la pista"
               >
                 <Sparkles size={13} />
-                <span>Auto-Silencio</span>
+                <span>Detectar silencio final</span>
               </button>
-              <button
-                type="button"
-                onClick={handleUndo}
-                disabled={pastHistory.length === 0}
-                className="p-1.5 rounded-lg bg-[#161925] hover:bg-[#1E2232] border border-white/[0.08] text-zinc-300 cursor-pointer disabled:opacity-35"
-                title="Deshacer (Ctrl+Z)"
-              >
-                <Undo2 size={14} />
-              </button>
-              <button
-                type="button"
-                onClick={handleRedo}
-                disabled={futureHistory.length === 0}
-                className="p-1.5 rounded-lg bg-[#161925] hover:bg-[#1E2232] border border-white/[0.08] text-zinc-300 cursor-pointer disabled:opacity-35"
-                title="Rehacer (Ctrl+Y)"
-              >
-                <Redo2 size={14} />
-              </button>
-            </div>
-          </div>
 
-          {/* Snap & Zero Crossing */}
-          <div className="flex flex-wrap items-center gap-3 border-t border-white/[0.06] pt-3">
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Imán Musical:
-              </span>
               <select
                 value={snapResolution}
                 onChange={(e) => setSnapResolution(e.target.value as TailSnapResolution)}
                 disabled={!selectedSong?.bpm}
-                className="rounded-lg bg-[#161925] border border-white/[0.08] px-2.5 py-1 text-xs text-zinc-200 disabled:opacity-45"
+                className="se-select se-select-compact"
+                aria-label="Cuantización de imán musical"
               >
-                <option value="off">Libre (ms exactos)</option>
-                <option value="bar">Compás (Bar)</option>
-                <option value="1/4">Negra (1/4)</option>
-                <option value="1/8">Corchea (1/8)</option>
-                <option value="1/16">Semicorchea (1/16)</option>
-                <option value="1/32">Fusa (1/32)</option>
+                <option value="off">Imán: Libre (ms)</option>
+                <option value="bar">Imán: Compás</option>
+                <option value="1/4">Imán: Negra 1/4</option>
+                <option value="1/8">Imán: Corchea 1/8</option>
+                <option value="1/16">Imán: Semicorchea 1/16</option>
+                <option value="1/32">Imán: Fusa 1/32</option>
               </select>
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input
-                type="checkbox"
+            <div className="pt-1">
+              <AppleSpringSwitch
                 checked={zeroCrossingSnap}
-                onChange={(e) => setZeroCrossingSnap(e.target.checked)}
-                className="accent-emerald-400 w-3.5 h-3.5 cursor-pointer"
+                onChange={setZeroCrossingSnap}
+                label="Cruce por cero anti-clic (±4 ms)"
               />
-              <span>Cruce por Cero anti-clic (±4 ms)</span>
-            </label>
+            </div>
           </div>
 
-          {/* Fade-Out Controls */}
-          <div className="flex flex-col gap-2 border-t border-white/[0.06] pt-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Column 2: Fundido de salida */}
+          <div className="xl:col-span-4 p-6 flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Sliders size={13} className="text-cyan-400" />
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  Fade-Out de Cierre:
-                </span>
-                <span className="font-mono text-xs font-bold text-cyan-300">
-                  {fadeOutMs >= 1000 ? `${(fadeOutMs / 1000).toFixed(2)} s` : `${fadeOutMs} ms`}
+                <Sliders size={14} className="text-[var(--se-ice)]" />
+                <span className="text-[14px] font-medium text-[var(--se-white)]">
+                  Fundido de salida
                 </span>
               </div>
+              <span className="se-tnum text-[13px] font-semibold text-[var(--se-ice)]">
+                {fadeOutMs >= 1000 ? `${(fadeOutMs / 1000).toFixed(2)} s` : `${fadeOutMs} ms`}
+              </span>
+            </div>
 
-              <div className="flex flex-wrap items-center gap-1">
-                {FADE_PRESETS_MS.map((fp) => (
+            <div className="se-segmented w-full justify-between" role="group" aria-label="Duración preestablecida de fundido">
+              {FADE_PRESETS_MS.map((fp) => {
+                const isActive = fadeOutMs === fp.ms;
+                return (
                   <button
                     key={fp.ms}
                     type="button"
                     disabled={!sourceBuffer}
+                    data-active={isActive}
                     onClick={() =>
                       pushSnapshot({
                         cutEndSec,
@@ -1315,19 +1485,22 @@ export const StemAudioEditorPage: React.FC = () => {
                         zeroCrossingSnap,
                       })
                     }
-                    className={`px-2 py-0.5 rounded-md text-[10.5px] font-mono border cursor-pointer disabled:opacity-40 ${
-                      fadeOutMs === fp.ms
-                        ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200 font-bold'
-                        : 'bg-[#161925] border-white/[0.08] text-zinc-400 hover:text-white'
-                    }`}
+                    className="se-segmented-btn se-tnum flex-1 py-1.5 text-[11.5px]"
                   >
-                    {fp.label}
+                    {isActive && (
+                      <motion.span
+                        layoutId="se-fade-seg"
+                        className="se-segmented-pill"
+                        transition={springTransition}
+                      />
+                    )}
+                    <span className="relative z-10">{fp.label}</span>
                   </button>
-                ))}
-              </div>
+                );
+              })}
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-3 pt-1">
               <input
                 type="range"
                 min={0}
@@ -1336,256 +1509,327 @@ export const StemAudioEditorPage: React.FC = () => {
                 value={fadeOutMs}
                 disabled={!sourceBuffer}
                 onChange={(e) => setFadeOutMs(Number(e.target.value))}
-                className="flex-1 min-w-[160px] accent-cyan-400 cursor-pointer"
+                className="se-slider flex-1"
+                aria-label="Duración de fundido de salida en milisegundos"
               />
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[12.5px] text-[var(--se-ink-secondary)]">Curva</span>
               <select
                 value={fadeOutCurve}
                 disabled={!sourceBuffer}
                 onChange={(e) => setFadeOutCurve(e.target.value as FadeOutCurveType)}
-                className="rounded-lg bg-[#161925] border border-white/[0.08] px-2.5 py-1 text-xs text-zinc-200"
+                className="se-select se-select-compact flex-1 max-w-[220px]"
+                aria-label="Curva de fundido de salida"
               >
-                <option value="sine">Curva Senoidal (Suave)</option>
-                <option value="logarithmic">Caída Natural (Reverb)</option>
-                <option value="linear">Curva Lineal</option>
+                <option value="sine">Senoidal suave</option>
+                <option value="logarithmic">Caída natural (Reverb)</option>
+                <option value="linear">Lineal</option>
               </select>
             </div>
           </div>
-        </div>
-      </div>
 
-      {/* Save / Update Track in Song Bar */}
-      <div className="rounded-2xl border border-white/[0.08] bg-[#10121B] p-4 flex flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Formato al Guardar:
-            </span>
-            <select
-              value={outputFormat}
-              onChange={(e) => setOutputFormat(e.target.value as StemOutputFormat)}
-              disabled={isSaving}
-              className="rounded-xl bg-[#161925] border border-white/[0.08] px-3 py-1.5 text-xs text-zinc-200"
-            >
-              <option value="auto">
-                Automático (
-                {selectedStem
-                  ? resolveStemOutputFormat('auto', selectedStem).toUpperCase()
-                  : 'WAV'}
-                )
-              </option>
-              <option value="wav">WAV 24-bit Studio (Sin pérdida)</option>
-              <option value="mp3">MP3 320 kbps</option>
-            </select>
+          {/* Column 3: Formato y guardado en la canción */}
+          <div className="xl:col-span-4 p-6 flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[14px] font-medium text-[var(--se-white)]">
+                Formato y guardado
+              </span>
 
-            {canRestoreOriginal && (
-              <button
-                type="button"
-                onClick={handleRestoreOriginal}
-                disabled={isSaving}
-                className="px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-xs font-semibold text-amber-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-                title="Volver a apuntar esta pista a su audio original completo previo al recorte"
-              >
-                <RotateCcw size={13} />
-                <span>Restaurar Original</span>
-              </button>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleDownloadLocal}
-              disabled={!sourceBuffer || isSaving}
-              className="px-3.5 py-2.5 rounded-xl bg-[#161925] hover:bg-[#1E2232] border border-white/[0.1] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-            >
-              <Download size={14} />
-              <span>Descargar Copia</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                if (!selectedStem) return;
-                setNewTrackNameDraft(`${selectedStem.name} (Recortada)`);
-                setShowNewTrackModal(true);
-              }}
-              disabled={!sourceBuffer || !selectedStem || isSaving}
-              className="px-3.5 py-2.5 rounded-xl bg-[#161925] hover:bg-[#1E2232] border border-white/[0.1] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-            >
-              <Plus size={14} />
-              <span>Guardar como Nueva Pista</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowBatchModal(true)}
-              disabled={!sourceBuffer || !selectedSong || selectedSong.stems.length < 2 || isSaving}
-              className="px-3.5 py-2.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/35 text-xs font-semibold text-violet-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-              title="Aplicar exactamente este punto final a todas las pistas de la canción"
-            >
-              <Layers size={14} />
-              <span>Recortar Todas las Pistas Aquí</span>
-            </button>
+              <div className="se-segmented" role="group" aria-label="Formato de archivo de salida">
+                {OUTPUT_FORMAT_OPTIONS.map((opt) => {
+                  const isActive = outputFormat === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={isSaving}
+                      data-active={isActive}
+                      onClick={() => setOutputFormat(opt.id)}
+                      className="se-segmented-btn px-2.5 py-1 text-[11.5px]"
+                    >
+                      {isActive && (
+                        <motion.span
+                          layoutId="se-fmt-seg"
+                          className="se-segmented-pill"
+                          transition={springTransition}
+                        />
+                      )}
+                      <span className="relative z-10">{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             <button
               type="button"
               onClick={handleUpdateExistingStem}
               disabled={!sourceBuffer || !selectedStem || isSaving || !hasPendingTrimChanges}
-              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#E11D48] to-[#BE123C] hover:from-[#F43F5E] hover:to-[#E11D48] text-white text-xs font-bold flex items-center gap-2 shadow-lg cursor-pointer disabled:opacity-40 transition-all"
+              className="se-btn se-btn-red w-full h-10 text-[13.5px]"
               title={
                 hasPendingTrimChanges
                   ? 'Subir audio recortado a Supabase y actualizar esta pista en la canción'
-                  : 'Mueve el marcador rojo hacia la izquierda para recortar el final antes de actualizar'
+                  : 'Mueve la cuchilla roja hacia la izquierda para recortar el final antes de guardar'
               }
             >
-              {isSaving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
-              <span>Actualizar Pista en la Canción</span>
+              {isSaving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
+              <span>Actualizar pista en la canción</span>
             </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadLocal}
+                disabled={!sourceBuffer || isSaving}
+                className="se-btn se-btn-ghost flex-1 px-3 h-8.5 text-xs"
+              >
+                <Download size={13} />
+                <span>Descargar</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (!selectedStem) return;
+                  setNewTrackNameDraft(`${selectedStem.name} (Recortada)`);
+                  setShowNewTrackModal(true);
+                }}
+                disabled={!sourceBuffer || !selectedStem || isSaving}
+                className="se-btn se-btn-ghost flex-1 px-3 h-8.5 text-xs"
+              >
+                <Plus size={13} />
+                <span>Nueva pista</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowBatchModal(true)}
+                disabled={!sourceBuffer || !selectedSong || selectedSong.stems.length < 2 || isSaving}
+                className="se-btn se-btn-ice flex-1 px-3 h-8.5 text-xs"
+                title="Aplicar este mismo punto final a todas las pistas de la canción"
+              >
+                <Layers size={13} />
+                <span>Aplicar a todas</span>
+              </button>
+
+              {canRestoreOriginal && (
+                <button
+                  type="button"
+                  onClick={handleRestoreOriginal}
+                  disabled={isSaving}
+                  className="se-btn se-btn-danger-outline w-full px-3 h-8 text-xs mt-0.5"
+                  title="Volver a apuntar esta pista a su audio original previo al recorte"
+                >
+                  <RotateCcw size={13} />
+                  <span>Restaurar pista original</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
-        {/* Upload / Processing Progress */}
-        {(isSaving || statusMessage) && (
-          <div className="rounded-xl border border-white/[0.08] bg-[#141723] px-3.5 py-2.5 flex flex-col gap-2">
-            <div className="flex items-center justify-between text-xs text-zinc-200">
-              <span>{statusMessage || 'Procesando...'}</span>
-              {isSaving && <span className="font-mono text-sky-300">{saveProgressPct}%</span>}
-            </div>
-            {isSaving && (
-              <div className="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-                <div
-                  className="h-full bg-gradient-to-r from-sky-400 to-rose-500 transition-all duration-200"
-                  style={{ width: `${Math.max(4, saveProgressPct)}%` }}
-                />
+        {/* Animated Upload / Progress & Post-Save Song Assembly Drawer */}
+        <AnimatePresence>
+          {(isSaving || statusMessage) && (
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 6 }}
+              transition={springTransition}
+              className="se-hairline-t px-6 py-3 bg-[#06080C] flex flex-col gap-2"
+            >
+              <div className="flex items-center justify-between text-[12.5px] text-[var(--se-ink)]">
+                <span>{statusMessage || 'Procesando...'}</span>
+                {isSaving && (
+                  <span className="se-tnum text-[var(--se-ice)] font-semibold">
+                    {saveProgressPct}%
+                  </span>
+                )}
               </div>
-            )}
-          </div>
-        )}
-
-        {/* Success Banner + Direct Link to Assemble Song */}
-        {saveSuccessInfo && (
-          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5">
-              <CheckCircle2 size={18} className="text-emerald-400 shrink-0 mt-0.5" />
-              <div>
-                <div className="text-sm font-semibold text-emerald-200">
-                  {saveSuccessInfo.message}
+              {isSaving && (
+                <div className="se-progress-track">
+                  <div
+                    className="se-progress-fill"
+                    style={{
+                      transform: `scaleX(${Math.max(0.03, Math.min(1, saveProgressPct / 100))})`,
+                    }}
+                  />
                 </div>
-                <div className="text-xs text-emerald-300/80 mt-0.5">
-                  Nueva duración: {formatTimeDetailed(saveSuccessInfo.newDurationSec)} · Tempo 100% intacto.
-                  {selectedSong?.hasExportedLiveMix
-                    ? ' Esta canción ya tenía un Mix En Vivo exportado: puedes re-exportarlo en Studio Prompter para incluir este recorte.'
-                    : ' Lista para mezclar y armar en Studio Prompter.'}
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <AnimatePresence>
+          {saveSuccessInfo && (
+            <motion.div
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 8 }}
+              transition={springTransition}
+              className="se-hairline-t px-6 py-4 flex flex-wrap items-center justify-between gap-4"
+              style={{
+                backgroundColor: '#050910',
+                borderTopColor: 'var(--se-ice-border)',
+              }}
+            >
+              <div className="flex items-start gap-3">
+                <CheckCircle2 size={18} className="text-[var(--se-ice)] shrink-0 mt-0.5" />
+                <div>
+                  <div className="text-[14px] font-medium text-[var(--se-white)]">
+                    {saveSuccessInfo.message}
+                  </div>
+                  <div className="text-[12.5px] text-[var(--se-ink-secondary)] mt-0.5">
+                    Nueva duración{' '}
+                    <span className="se-tnum text-[var(--se-ice)]">
+                      {formatTimeDetailed(saveSuccessInfo.newDurationSec)}
+                    </span>{' '}
+                    con tempo intacto.{' '}
+                    {selectedSong?.hasExportedLiveMix
+                      ? 'Esta canción ya tiene un Mix En Vivo exportado: puedes re-exportarlo en Studio Prompter.'
+                      : 'Lista para mezclar y armar en Studio Prompter.'}
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => navigate('/studio')}
-                className="px-3 py-2 rounded-xl bg-[#161925] hover:bg-[#1E2232] border border-white/[0.1] text-xs font-semibold text-zinc-200 cursor-pointer"
-              >
-                Ver en Stem Studio
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate('/editor')}
-                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-              >
-                <span>Armar Canción en Prompter</span>
-                <ArrowRight size={14} />
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => navigate('/studio')}
+                  className="se-btn se-btn-ghost px-3.5 h-9 text-xs"
+                >
+                  Ver en Stem Studio
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate('/editor')}
+                  className="se-btn se-btn-white px-4 h-9 text-xs"
+                >
+                  <span>Armar canción en Prompter</span>
+                  <ArrowRight size={14} />
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </footer>
 
       {/* Modal: Save as New Track */}
-      {showNewTrackModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#12141E] p-5 shadow-2xl flex flex-col gap-4">
-            <h3 className="text-base font-bold text-white">Guardar como Nueva Pista</h3>
-            <p className="text-xs text-zinc-400">
-              Se conservará intacta la pista original y se agregará esta copia recortada dentro de{' '}
-              <span className="text-zinc-200 font-semibold">{selectedSong?.title}</span>.
-            </p>
-            <input
-              type="text"
-              value={newTrackNameDraft}
-              onChange={(e) => setNewTrackNameDraft(e.target.value)}
-              placeholder="Nombre de la nueva pista..."
-              className="w-full rounded-xl bg-[#181B28] border border-white/15 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-sky-400"
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowNewTrackModal(false)}
-                className="px-4 py-2 rounded-xl bg-[#1A1D2B] text-xs font-semibold text-zinc-300 cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveAsNewTrack}
-                className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold cursor-pointer"
-              >
-                Guardar Pista
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <AnimatePresence>
+        {showNewTrackModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: prefersReducedMotion ? 0 : 0.16 }}
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={springTransition}
+              className="w-full max-w-md rounded-2xl bg-[#0B0D12] border border-[var(--se-hairline-strong)] p-6 shadow-2xl flex flex-col gap-4"
+            >
+              <h3 className="text-[17px] font-semibold text-[var(--se-white)]">
+                Guardar como nueva pista
+              </h3>
+              <p className="text-[13px] text-[var(--se-ink-secondary)] leading-relaxed">
+                Se conservará intacta la pista original y se agregará esta copia recortada dentro de{' '}
+                <span className="text-[var(--se-white)] font-medium">{selectedSong?.title}</span>.
+              </p>
+              <input
+                type="text"
+                value={newTrackNameDraft}
+                onChange={(e) => setNewTrackNameDraft(e.target.value)}
+                placeholder="Nombre de la nueva pista"
+                className="w-full rounded-xl bg-[var(--se-well)] border border-[var(--se-hairline-strong)] px-3.5 py-2.5 text-sm text-[var(--se-white)] focus:outline-none"
+              />
+              <div className="flex justify-end gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowNewTrackModal(false)}
+                  className="se-btn se-btn-ghost px-4 h-9 text-xs"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveAsNewTrack}
+                  className="se-btn se-btn-white px-4 h-9 text-xs"
+                >
+                  Guardar pista
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Modal: Batch Trim All Stems of Song */}
-      {showBatchModal && selectedSong && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-2xl border border-white/10 bg-[#12141E] p-5 shadow-2xl flex flex-col gap-4">
-            <div className="flex items-center gap-2.5 text-violet-300">
-              <Layers size={19} />
-              <h3 className="text-base font-bold text-white">
-                Recortar Final de Toda la Canción ({formatTimeDetailed(cutEndSec)})
-              </h3>
-            </div>
-            <p className="text-xs text-zinc-300 leading-relaxed">
-              Esta acción recortará exactamente en{' '}
-              <span className="font-mono font-bold text-white">{formatTimeDetailed(cutEndSec)}</span>{' '}
-              ({affectedBatchStemsCount} pistas que superan esta duración en{' '}
-              <span className="font-semibold text-white">"{selectedSong.title}"</span>), manteniendo
-              el inicio <code className="text-emerald-300">0:00</code> y el BPM 100% intactos y
-              guardando respaldo original de cada una.
-            </p>
-            <label className="flex items-start gap-2.5 rounded-xl bg-[#171A27] border border-white/[0.08] p-3 text-xs text-zinc-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={trimPrompterGridBeyondCut}
-                onChange={(e) => setTrimPrompterGridBeyondCut(e.target.checked)}
-                className="accent-violet-400 mt-0.5 w-3.5 h-3.5 cursor-pointer"
-              />
-              <span>
-                Ajustar también la grilla de compases, acordes y secciones de Studio Prompter para
-                que terminen en {formatTimeDetailed(cutEndSec)}.
-              </span>
-            </label>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowBatchModal(false)}
-                className="px-4 py-2 rounded-xl bg-[#1A1D2B] text-xs font-semibold text-zinc-300 cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmBatchTrim}
-                className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold cursor-pointer"
-              >
-                Recortar {affectedBatchStemsCount} Pistas en Lote
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <AnimatePresence>
+        {showBatchModal && selectedSong && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: prefersReducedMotion ? 0 : 0.16 }}
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={springTransition}
+              className="w-full max-w-lg rounded-2xl bg-[#0B0D12] border border-[var(--se-hairline-strong)] p-6 shadow-2xl flex flex-col gap-4"
+            >
+              <div className="flex items-center gap-2.5">
+                <Layers size={18} className="text-[var(--se-ice)]" />
+                <h3 className="text-[17px] font-semibold text-[var(--se-white)]">
+                  Recortar final de toda la canción ({formatTimeDetailed(cutEndSec)})
+                </h3>
+              </div>
+              <p className="text-[13px] text-[var(--se-ink-secondary)] leading-relaxed">
+                Esta acción recortará exactamente en{' '}
+                <span className="se-tnum font-semibold text-[var(--se-white)]">
+                  {formatTimeDetailed(cutEndSec)}
+                </span>{' '}
+                las {affectedBatchStemsCount} pistas que superan esta duración en{' '}
+                <span className="text-[var(--se-white)] font-medium">"{selectedSong.title}"</span>,
+                manteniendo <span className="se-tnum text-[var(--se-ice)]">0:00</span> y el BPM
+                intactos y guardando respaldo original de cada una.
+              </p>
+
+              <div className="rounded-xl bg-[var(--se-well)] border border-[var(--se-hairline)] p-3.5">
+                <AppleSpringSwitch
+                  checked={trimPrompterGridBeyondCut}
+                  onChange={setTrimPrompterGridBeyondCut}
+                  label={`Ajustar también compases, acordes y secciones en Prompter hasta ${formatTimeDetailed(cutEndSec)}`}
+                />
+              </div>
+
+              <div className="flex justify-end gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowBatchModal(false)}
+                  className="se-btn se-btn-ghost px-4 h-9 text-xs"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmBatchTrim}
+                  className="se-btn se-btn-red px-4 h-9 text-xs"
+                >
+                  Recortar {affectedBatchStemsCount} pistas en lote
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };
