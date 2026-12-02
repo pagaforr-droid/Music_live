@@ -27,6 +27,7 @@ import {
   X,
   Menu,
   Smartphone,
+  Scissors,
 } from 'lucide-react';
 import { TanduMusicosLogo } from './TanduMusicosLogo';
 import {
@@ -134,6 +135,7 @@ export default function Layout() {
     canAccessModule('soundcheck');
   const hasEstudioGroup =
     canAccessModule('studio') ||
+    canAccessModule('stem_editor') ||
     canAccessModule('mastering') ||
     canAccessModule('sample_lab') ||
     canAccessModule('editor') ||
@@ -385,6 +387,27 @@ export default function Layout() {
                       />
                       {isSidebarOpen && (
                         <span className="text-[13px] tracking-tight whitespace-nowrap">Stem Studio</span>
+                      )}
+                      {isActive && (
+                        <span className="absolute right-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-[#e11d48] rounded-l-full" />
+                      )}
+                    </>
+                  )}
+                </NavLink>
+              )}
+
+              {canAccessModule('stem_editor') && (
+                <NavLink to="/stem-editor" className={({ isActive }) => navLinkClass(isActive)} title="Recorte de Stems">
+                  {({ isActive }) => (
+                    <>
+                      <Scissors
+                        size={19}
+                        className={`shrink-0 transition-colors ${
+                          isActive ? 'text-[#e11d48]' : 'text-[#8e96a4] group-hover:text-white'
+                        }`}
+                      />
+                      {isSidebarOpen && (
+                        <span className="text-[13px] tracking-tight whitespace-nowrap">Recorte de Stems</span>
                       )}
                       {isActive && (
                         <span className="absolute right-0 top-1/2 -translate-y-1/2 w-1 h-5 bg-[#e11d48] rounded-l-full" />

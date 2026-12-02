@@ -138,8 +138,38 @@ export default function LivePrompter() {
     bc.onmessage = (event) => {
       if (event.data?.senderId === broadcastSenderIdRef.current) return;
       const msgType = event.data?.type;
+      if (!event.data?.songId || event.data.songId !== activeSongIdRef.current) return;
+
+      if (msgType === 'STEM_AUDIO_UPDATED') {
+        const updatedStemId = event.data?.stemId as string | undefined;
+        const updatedUrl = event.data?.fileUrl as string | undefined;
+        const updatedDur = Number(event.data?.durationSec);
+        if (updatedStemId && updatedUrl) {
+          setDbStems((prev) =>
+            prev.map((st: any) =>
+              st.id === updatedStemId
+                ? {
+                    ...st,
+                    file_url: updatedUrl,
+                    metadata: {
+                      ...(st.metadata || {}),
+                      ...(Number.isFinite(updatedDur) ? { duration_seconds: Math.round(updatedDur) } : {}),
+                    },
+                  }
+                : st
+            )
+          );
+          setStems((prev) =>
+            prev.map((st) => (st.id === updatedStemId ? { ...st, url: updatedUrl } : st))
+          );
+          setAudioLoaded(false);
+          setSaveToastMsg('Pista actualizada desde Editor de Stems. Presiona "Cargar Audio" para usar el nuevo recorte.');
+        }
+        return;
+      }
+
       const incoming = event.data?.prompter_data || event.data?.prompterData;
-      if (!event.data?.songId || event.data.songId !== activeSongIdRef.current || !incoming) return;
+      if (!incoming) return;
 
       if (msgType === 'SONG_LYRICS_UPDATED') {
         setPrompterData((prev) => ({

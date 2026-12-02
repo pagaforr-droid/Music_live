@@ -142,6 +142,7 @@ describe('User Management & Granular Module Access Control', () => {
     });
 
     expect(canUserAccessModule(producer, 'sample_lab')).toBe(true);
+    expect(canUserAccessModule(producer, 'stem_editor')).toBe(true);
     expect(canUserAccessModule(producer, 'practice')).toBe(true);
     // Any non-admin user defaults to Práctica MP3 Local (/practice) on load
     expect(getFirstAllowedPathForUser(producer)).toBe('/practice');
@@ -235,6 +236,7 @@ describe('User Management & Granular Module Access Control', () => {
 
     expect(resolveModuleByPathname('/practice')?.id).toBe('practice');
     expect(resolveModuleByPathname('/concert')?.id).toBe('concert');
+    expect(resolveModuleByPathname('/stem-editor')?.id).toBe('stem_editor');
     expect(resolveModuleByPathname('/sample-lab')?.id).toBe('sample_lab');
     expect(resolveModuleByPathname('/admin/users')?.id).toBe('users_admin');
     expect(resolveModuleByPathname('/nacion-cms')?.id).toBe('nacion_cms');

@@ -101,6 +101,16 @@ export const APP_MODULES: AppModuleDefinition[] = [
     matchPaths: ['/studio'],
   },
   {
+    id: 'stem_editor',
+    label: 'Recorte de Stems',
+    shortLabel: 'Recorte Audio',
+    description:
+      'Edición quirúrgica de final de pistas (Tail Trim) con tempo 100% intacto y actualización directa en la canción.',
+    category: 'estudio',
+    primaryPath: '/stem-editor',
+    matchPaths: ['/stem-editor'],
+  },
+  {
     id: 'mastering',
     label: 'Mastering Pro',
     shortLabel: 'Mastering Pro',
@@ -193,6 +203,7 @@ export const USER_ROLE_PRESETS: Record<UserRoleId, UserRolePreset> = {
     defaultModules: [
       'practice',
       'studio',
+      'stem_editor',
       'mastering',
       'sample_lab',
       'editor',
@@ -207,7 +218,7 @@ export const USER_ROLE_PRESETS: Record<UserRoleId, UserRolePreset> = {
     label: 'Ingeniero En Vivo (FOH)',
     badgeColor: '#10b981',
     description: 'Operación de Práctica MP3 Local, concierto en directo, Soundcheck I/O, Setlists, Stems e In-Ear.',
-    defaultModules: ['practice', 'concert', 'setlists', 'soundcheck', 'studio', 'editor', 'mobile_inear'],
+    defaultModules: ['practice', 'concert', 'setlists', 'soundcheck', 'studio', 'stem_editor', 'editor', 'mobile_inear'],
   },
   stage_musician: {
     id: 'stage_musician',
@@ -556,6 +567,10 @@ export function canUserAccessModule(
   }
   // Guarantee every active non-admin user can always access their default landing page (/practice)
   if (moduleId === 'practice') {
+    return true;
+  }
+  // Retro-compatible: users with Stem Studio access can also open Recorte de Stems (/stem-editor)
+  if (moduleId === 'stem_editor' && profile.allowed_modules.includes('studio')) {
     return true;
   }
   return profile.allowed_modules.includes(moduleId);

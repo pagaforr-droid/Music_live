@@ -37,6 +37,9 @@ const SampleLabModule = lazy(() =>
     default: m.SampleLabModule,
   }))
 );
+const StemAudioEditorPage = lazy(() =>
+  import('./modules/stem-editor/pages/StemAudioEditorPage')
+);
 
 const RouteSuspenseFallback = () => (
   <div className="flex h-full min-h-[60vh] w-full items-center justify-center bg-[#0b0d13] text-zinc-400">
@@ -228,6 +231,14 @@ function AppRoutes() {
             element={
               <ModuleGuard moduleId="studio">
                 <StemStudio />
+              </ModuleGuard>
+            }
+          />
+          <Route
+            path="/stem-editor"
+            element={
+              <ModuleGuard moduleId="stem_editor">
+                <StemAudioEditorPage />
               </ModuleGuard>
             }
           />

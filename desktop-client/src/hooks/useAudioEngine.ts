@@ -68,6 +68,7 @@ export const useAudioEngine = (initialStems: StemTrack[]) => {
   const gainNodes = useRef<Map<string, GainNode>>(new Map());
   const pannerNodes = useRef<Map<string, StereoPannerNode>>(new Map());
   const buffers = useRef<Map<string, AudioBuffer>>(new Map());
+  const bufferUrls = useRef<Map<string, string>>(new Map());
 
   // Limpiar RAM de canciones anteriores para evitar Out Of Memory
   useEffect(() => {
@@ -75,6 +76,7 @@ export const useAudioEngine = (initialStems: StemTrack[]) => {
     for (const id of buffers.current.keys()) {
       if (!currentStemIds.has(id)) {
         buffers.current.delete(id);
+        bufferUrls.current.delete(id);
       }
     }
   }, [stems]);
@@ -239,13 +241,17 @@ export const useAudioEngine = (initialStems: StemTrack[]) => {
     let maxDuration = 0;
 
     for (const stem of activeStemsArray) {
-      if (buffers.current.has(stem.id)) {
+      if (buffers.current.has(stem.id) && bufferUrls.current.get(stem.id) === stem.url) {
         const cachedBuf = buffers.current.get(stem.id);
         if (cachedBuf && cachedBuf.duration > maxDuration) {
           maxDuration = cachedBuf.duration;
         }
         loadedCount++;
         continue;
+      }
+      if (buffers.current.has(stem.id)) {
+        buffers.current.delete(stem.id);
+        bufferUrls.current.delete(stem.id);
       }
       try {
         // Si es el metrónomo sintético o cues, no hacemos fetch
@@ -271,6 +277,7 @@ export const useAudioEngine = (initialStems: StemTrack[]) => {
           const audioBuffer = await audioContext.current.decodeAudioData(arrayBuffer);
           console.log(`[Cazador de Errores] Decodificación exitosa para ${stem.name}.`);
           buffers.current.set(stem.id, audioBuffer);
+          bufferUrls.current.set(stem.id, stem.url);
           if (audioBuffer.duration > maxDuration) {
             maxDuration = audioBuffer.duration;
           }
@@ -719,6 +726,8 @@ export const useAudioEngine = (initialStems: StemTrack[]) => {
     sourceNodes.current.clear();
     gainNodes.current.clear();
     pannerNodes.current.clear();
+    buffers.current.clear();
+    bufferUrls.current.clear();
     isPlayingRef.current = false;
     setIsPlaying(false);
     pauseTime.current = 0;

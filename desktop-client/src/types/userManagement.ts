@@ -4,6 +4,7 @@ export type AppModuleId =
   | 'setlists'
   | 'soundcheck'
   | 'studio'
+  | 'stem_editor'
   | 'mastering'
   | 'sample_lab'
   | 'editor'

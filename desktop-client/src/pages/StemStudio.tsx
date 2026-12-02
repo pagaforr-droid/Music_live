@@ -10,7 +10,7 @@ import {
   type DspPreset,
   type PitchMode,
 } from '../lib/dspDecorrelator';
-import { Music, FolderPlus, Disc3, FileAudio, Loader2, Trash2, Sparkles, CheckCircle, RefreshCw, Play, Pause, Plus, Shield, Zap, Cloud, Star, ArrowRight, Edit3, Save, Search, ChevronRight, Layers } from 'lucide-react';
+import { Music, FolderPlus, Disc3, FileAudio, Loader2, Trash2, Sparkles, CheckCircle, RefreshCw, Play, Pause, Plus, Shield, Zap, Cloud, Star, ArrowRight, Edit3, Save, Search, ChevronRight, Layers, Scissors } from 'lucide-react';
 import {
   findMasterAndDrumStems,
   decodeAudioUrlToBuffer,
@@ -192,10 +192,32 @@ export default function StemStudio() {
     }
   }, [selectedSongId, songs]);
 
-  // Stop DSP polling when the page unmounts
+  // Stop DSP polling when the page unmounts & sync tail-trimmed stems in real time
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; };
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      bc = new BroadcastChannel('tandu_stage_sync');
+      bc.onmessage = (event) => {
+        if (event.data?.type === 'STEM_AUDIO_UPDATED' && event.data?.songId === selectedSongRef.current) {
+          const updatedStemId = event.data.stemId as string | undefined;
+          if (updatedStemId) {
+            setWaveformsMap((prev) => {
+              const next = { ...prev };
+              delete next[updatedStemId];
+              return next;
+            });
+          }
+          if (selectedSongRef.current) {
+            void fetchStems(selectedSongRef.current);
+          }
+        }
+      };
+    }
+    return () => {
+      mountedRef.current = false;
+      bc?.close();
+    };
   }, []);
 
   const [isUploadingWatermark, setIsUploadingWatermark] = useState(false);
@@ -2085,6 +2107,11 @@ export default function StemStudio() {
                                   DSP {stem.metadata?.dsp_preset ? String(stem.metadata.dsp_preset).toUpperCase() : 'CLEAN'}
                                 </span>
                               )}
+                              {Boolean(stem.metadata?.tail_trimmed) && (
+                                <span className="text-[8.5px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 shadow-xs whitespace-nowrap">
+                                  ✂ Recortada
+                                </span>
+                              )}
                               {isPlayingThis && (
                                 <span className="text-[9px] font-mono text-emerald-700 font-bold ml-auto tabular-nums whitespace-nowrap">
                                   {formatMmSs(playProgress.current)} / {formatMmSs(playProgress.duration)}
@@ -2134,7 +2161,7 @@ export default function StemStudio() {
                           </div>
 
                           {/* Controls (Right) */}
-                          <div className="w-[210px] flex items-center justify-end px-4 gap-2 shrink-0">
+                          <div className="w-auto flex items-center justify-end px-4 gap-2 shrink-0">
                             <button
                               type="button"
                               onClick={() => toggleMasterStem(stem)}
@@ -2170,6 +2197,21 @@ export default function StemStudio() {
                               title={`Decorrelacionar "${stem.name}" con preset ${PRESET_SHORT_LABEL[dspPreset]}`}
                             >
                               {isThisDecorrelating ? <Loader2 size={13} className="animate-spin" /> : <Shield size={13} />}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                navigate(
+                                  `/stem-editor?songId=${encodeURIComponent(
+                                    selectedSongId || ''
+                                  )}&stemId=${encodeURIComponent(stem.id)}`
+                                )
+                              }
+                              className="px-2.5 h-8 flex items-center gap-1 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-bold transition-all cursor-pointer shadow-xs shrink-0 whitespace-nowrap"
+                              title={`Recortar el final de "${stem.name}" sin alterar el tempo`}
+                            >
+                              <Scissors size={12} />
+                              <span>Recortar</span>
                             </button>
                             <button
                               onClick={() =>
