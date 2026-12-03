@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   LyricLine,
   LyricFontFamily,
@@ -20,6 +20,13 @@ import {
 
 export type { LyricLine } from '../types/lyrics';
 
+export interface ProjectorClockAnchor {
+  mediaTimeSec: number;
+  anchorPerfMs: number;
+  isPlaying: boolean;
+  playbackRate?: number;
+}
+
 interface LyricVisualizerProps {
   currentTime: number; // In seconds (from LiveConcert audio engine)
   lyrics: LyricLine[];
@@ -31,6 +38,76 @@ interface LyricVisualizerProps {
   background?: LyricBackgroundConfig;
   waveformPeaks?: number[];
   totalDurationMs?: number;
+  clockAnchor?: ProjectorClockAnchor | null;
+}
+
+/**
+ * Normaliza cualquier formato de líneas de letra (`startMs`/`durationMs` de LyricStudio
+ * o `time`/`duration` heredados en segundos) eliminando cualquier `NaN` para garantizar
+ * proyección infalible tanto en Stage Dual como en Proyector HDMI.
+ */
+export function normalizeLyricsForVisualizer(rawLyrics: any[] | null | undefined): LyricLine[] {
+  if (!Array.isArray(rawLyrics) || rawLyrics.length === 0) return [];
+
+  const validRaw = rawLyrics.filter(
+    (l) => l && typeof l.text === 'string' && l.text.trim().length > 0
+  );
+  if (validRaw.length === 0) return [];
+
+  const withResolvedStart = validRaw.map((l, idx) => {
+    const startMs =
+      typeof l.startMs === 'number' && Number.isFinite(l.startMs)
+        ? Math.max(0, l.startMs)
+        : typeof l.time === 'number' && Number.isFinite(l.time)
+        ? Math.max(0, Math.round(l.time * 1000))
+        : 0;
+
+    return { raw: l, idx, startMs };
+  });
+
+  // Orden auxiliar por inicio para inferir duraciones faltantes sin alterar el orden original si no hace falta
+  const sortedByStart = [...withResolvedStart].sort((a, b) => a.startMs - b.startMs);
+  const inferredDurByIdx = new Map<number, number>();
+  for (let i = 0; i < sortedByStart.length; i++) {
+    const cur = sortedByStart[i];
+    const next = sortedByStart[i + 1];
+    const rawDurMs =
+      typeof cur.raw.durationMs === 'number' &&
+      Number.isFinite(cur.raw.durationMs) &&
+      cur.raw.durationMs > 0
+        ? cur.raw.durationMs
+        : typeof cur.raw.duration === 'number' &&
+          Number.isFinite(cur.raw.duration) &&
+          cur.raw.duration > 0
+        ? Math.round(cur.raw.duration * 1000)
+        : next && next.startMs > cur.startMs
+        ? Math.max(500, Math.min(8000, next.startMs - cur.startMs))
+        : 4000;
+    inferredDurByIdx.set(cur.idx, rawDurMs);
+  }
+
+  return withResolvedStart.map(({ raw: l, idx, startMs }) => {
+    const durationMs = inferredDurByIdx.get(idx) ?? 4000;
+    const fontSizeNum = Number(l.fontSize);
+    const posXNum = Number(l.positionX);
+    const posYNum = Number(l.positionY);
+
+    return {
+      ...l,
+      id: typeof l.id === 'string' && l.id.trim().length > 0 ? l.id : `lyric-norm-${idx}`,
+      text: l.text,
+      placed: l.placed,
+      startMs,
+      durationMs,
+      effect: l.effect || 'capcut-karaoke',
+      fontFamily: l.fontFamily || 'Montserrat',
+      fontSize: Number.isFinite(fontSizeNum) && fontSizeNum > 0 ? fontSizeNum : 108,
+      positionX: Number.isFinite(posXNum) ? posXNum : 0.5,
+      positionY: Number.isFinite(posYNum) ? posYNum : 0.5,
+      primaryColor: typeof l.primaryColor === 'string' && l.primaryColor ? l.primaryColor : '#ffffff',
+      accentColor: typeof l.accentColor === 'string' && l.accentColor ? l.accentColor : '#ef4444',
+    } as LyricLine;
+  });
 }
 
 export interface RenderLyricFrameOptions {
@@ -1315,7 +1392,7 @@ export function renderLyricCanvasFrame(
   }
 
   // 3. Render Placed Active Lyric Lines
-  const candidates = (lyrics || []).filter((l) => l.text && l.text.trim().length > 0);
+  const candidates = normalizeLyricsForVisualizer(lyrics);
   const placedLyrics = candidates.some((l) => l.placed !== false)
     ? candidates.filter((l) => l.placed !== false)
     : candidates;
@@ -3019,10 +3096,18 @@ export const LyricVisualizer: React.FC<LyricVisualizerProps> = ({
   background,
   waveformPeaks,
   totalDurationMs,
+  clockAnchor,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [fontsTick, setFontsTick] = useState(0);
   const bgImageRef = useRef<HTMLImageElement | null>(null);
+  const latestCurrentTimeRef = useRef<number>(currentTime);
+  const clockAnchorRef = useRef<ProjectorClockAnchor | null | undefined>(clockAnchor);
+
+  latestCurrentTimeRef.current = currentTime;
+  clockAnchorRef.current = clockAnchor;
+
+  const normalizedLyrics = useMemo(() => normalizeLyricsForVisualizer(lyrics), [lyrics]);
 
   useEffect(() => {
     let alive = true;
@@ -3048,17 +3133,32 @@ export const LyricVisualizer: React.FC<LyricVisualizerProps> = ({
     };
   }, [background?.imageUrl]);
 
+  const effectiveIsPlaying = clockAnchor ? clockAnchor.isPlaying : isPlaying;
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let animationFrameId: number;
+    let animationFrameId = 0;
+
+    const computeTimeSec = () => {
+      const anchor = clockAnchorRef.current;
+      if (anchor) {
+        const base = Number.isFinite(anchor.mediaTimeSec) ? anchor.mediaTimeSec : 0;
+        if (!anchor.isPlaying) return base;
+        const rate = anchor.playbackRate ?? 1;
+        const elapsedSec = Math.max(0, (performance.now() - anchor.anchorPerfMs) / 1000);
+        return base + elapsedSec * rate;
+      }
+      const cur = Number(latestCurrentTimeRef.current);
+      return Number.isFinite(cur) ? cur : 0;
+    };
 
     const render = () => {
-      const timeMs = currentTime * 1000;
-      renderLyricCanvasFrame(ctx, canvas.width, canvas.height, timeMs, lyrics, {
+      const timeMs = computeTimeSec() * 1000;
+      renderLyricCanvasFrame(ctx, canvas.width, canvas.height, timeMs, normalizedLyrics, {
         bpm,
         firstBeatOffset,
         beatTimes,
@@ -3068,7 +3168,7 @@ export const LyricVisualizer: React.FC<LyricVisualizerProps> = ({
         backgroundImageElement: bgImageRef.current,
       });
 
-      if (isPlaying) {
+      if (effectiveIsPlaying) {
         animationFrameId = requestAnimationFrame(render);
       }
     };
@@ -3079,9 +3179,12 @@ export const LyricVisualizer: React.FC<LyricVisualizerProps> = ({
       if (animationFrameId) cancelAnimationFrame(animationFrameId);
     };
   }, [
-    currentTime,
-    lyrics,
-    isPlaying,
+    // Cuando hay clockAnchor en reproducción, el rAF interpola en vivo sin depender de renders por frame;
+    // en pausa o sin clockAnchor, re-renderiza ante cualquier cambio de currentTime o clockAnchor.
+    effectiveIsPlaying ? 0 : currentTime,
+    effectiveIsPlaying ? null : clockAnchor,
+    normalizedLyrics,
+    effectiveIsPlaying,
     bpm,
     firstBeatOffset,
     beatTimes,

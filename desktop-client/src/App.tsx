@@ -17,6 +17,7 @@ const LivePrompter = lazy(() => import('./pages/LivePrompter'));
 const StemStudio = lazy(() => import('./pages/StemStudio'));
 const SetlistBuilder = lazy(() => import('./pages/SetlistBuilder'));
 const LiveConcert = lazy(() => import('./pages/LiveConcert'));
+const StageProjectorView = lazy(() => import('./pages/StageProjectorView'));
 const MusicianPracticePlayer = lazy(() => import('./pages/MusicianPracticePlayer'));
 const StageSoundcheck = lazy(() => import('./pages/StageSoundcheck'));
 const MobileInEar = lazy(() => import('./pages/MobileInEar'));
@@ -308,7 +309,15 @@ function AppRoutes() {
           />
         </Route>
 
-        {/* Public Band Websites */}
+        {/* Public Band Websites & Dedicated Zero-Latency HDMI Projector */}
+        <Route
+          path="/projector"
+          element={
+            <Suspense fallback={<div className="h-screen w-screen bg-black" />}>
+              <StageProjectorView />
+            </Suspense>
+          }
+        />
         <Route path="/lanacion_delleon_web" element={<LaNacionDelLeon />} />
         <Route path="/la-nacion-del-leon" element={<Navigate to="/lanacion_delleon_web" replace />} />
         <Route path="/la-nacion-del-leon-web" element={<Navigate to="/lanacion_delleon_web" replace />} />

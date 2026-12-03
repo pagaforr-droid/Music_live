@@ -48,6 +48,10 @@ const PUBLIC_WEB_PREFIXES = [
 function isPublicBandRoute(): boolean {
   if (typeof window === 'undefined') return false;
   const path = window.location.pathname.toLowerCase();
+  const isProjectorQuery = new URLSearchParams(window.location.search).get('projector') === '1';
+  if (path === '/projector' || path.startsWith('/projector/') || isProjectorQuery) {
+    return true;
+  }
   return PUBLIC_WEB_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
 }
 
@@ -119,9 +123,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
       setUserProfile(immediateLocal);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        renewMusicianOfflineLease(immediateLocal.email);
+        if (activeSupabaseSession) {
+          setSession(activeSupabaseSession);
+          setUser(activeSupabaseSession.user);
+        } else {
+          const synthetic = buildSyntheticSessionFromProfile(immediateLocal);
+          setSession((prev) => prev || synthetic.session);
+          setUser((prev) => prev || synthetic.user);
+        }
+        return;
+      }
     }
 
-    const resolved = await resolveOrBootstrapUserProfile(email);
+    const resolved = await Promise.race([
+      resolveOrBootstrapUserProfile(email),
+      new Promise<TanduUserProfile>((resolve) => {
+        if (immediateLocal) {
+          window.setTimeout(() => resolve(immediateLocal), 2500);
+        }
+      }),
+    ]);
     if (resolved.status !== 'active') {
       writeManagedAuthSessionEmail(null);
       void clearAllLocalMp3Vault();
@@ -165,9 +188,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const startTime = Date.now();
     const MIN_LOADING_TIME = skipSplash ? 0 : 3000;
 
-    supabase.auth
-      .getSession()
-      .then(async ({ data: { session: supaSession } }) => {
+    if (skipSplash) {
+      setAuthReady(true);
+      setLoading(false);
+    }
+
+    const sessionPromise =
+      typeof navigator !== 'undefined' && navigator.onLine === false
+        ? Promise.resolve({ data: { session: null } } as any)
+        : Promise.race([
+            supabase.auth.getSession(),
+            new Promise<any>((resolve) =>
+              window.setTimeout(() => resolve({ data: { session: null } }), 2500)
+            ),
+          ]);
+
+    sessionPromise
+      .then(async ({ data: { session: supaSession } }: any) => {
         if (supaSession?.user?.email) {
           writeManagedAuthSessionEmail(supaSession.user.email);
           await syncProfileForEmail(supaSession.user.email, supaSession);
