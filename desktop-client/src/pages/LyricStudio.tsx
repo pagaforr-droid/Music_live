@@ -906,7 +906,7 @@ export default function LyricStudio() {
     };
   }, [pxPerSec, getSnappedTime]);
 
-  // Save to Supabase (100% compatible with LiveConcert.tsx)
+  // Save to Supabase (100% compatible with LiveConcert.tsx; preserves live arrangements & sections)
   const handleSave = async () => {
     if (!songData) return;
     const syncedAgainstFohMix = Boolean(songData.foh_mix_url && selectedAudioUrl === songData.foh_mix_url);
@@ -915,8 +915,14 @@ export default function LyricStudio() {
       preRollSec: syncedAgainstFohMix ? resolveEffectivePreRoll(songData) : 0,
       savedAt: new Date().toISOString(),
     };
+    const { data: latestSongRow } = await supabase
+      .from('songs')
+      .select('prompter_data')
+      .eq('id', songData.id)
+      .single();
+    const basePd = latestSongRow?.prompter_data || songData.prompter_data || {};
     const newPrompterData = {
-      ...songData.prompter_data,
+      ...basePd,
       lyrics,
       background: backgroundConfig,
       lyricsSyncMeta,

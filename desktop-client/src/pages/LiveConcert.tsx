@@ -1,8 +1,9 @@
-import { useEffect, useState, useRef, useCallback } from 'react';
+import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import { Prompter, getSectionSolidStyle } from '../components/Prompter';
 import { LyricVisualizer } from '../components/LyricVisualizer';
+import { LiveArrangementPanel } from '../components/LiveArrangementPanel';
 import StageProjectorView from './StageProjectorView';
 import { useStageProjectorManager } from '../hooks/useStageProjectorManager';
 import {
@@ -38,6 +39,7 @@ import {
   Power,
   ChevronDown,
   ShieldCheck,
+  Layers,
 } from 'lucide-react';
 import {
   type ReadySlaveClient,
@@ -95,6 +97,14 @@ import {
   resolveLyricsTimeMapping,
 } from '../utils/cueEngine';
 import {
+  type SongArrangementConfig,
+  assembleArrangedAudioBuffer,
+  compileLiveArrangement,
+  ensureSectionsHaveStableIds,
+  hasActiveLiveArrangement,
+  resolveSourceMusicDurationSec,
+} from '../utils/arrangementEngine';
+import {
   STAGE_EQ_18_BANDS,
   StageEqProfile,
   StageBusDspNodes,
@@ -141,8 +151,16 @@ interface PcRamCachedSongEntry {
   audioTier?: 'wav_master' | 'mp3_failover' | 'mp3_rehearsal';
 }
 
+interface PcRawLinearSongEntry {
+  rawFohBuffer: AudioBuffer;
+  rawCueBuffer: AudioBuffer | null;
+  audioTier: 'wav_master' | 'mp3_failover' | 'mp3_rehearsal';
+  rawSourceMusicDurationSec: number;
+}
+
 // Cachés persistentes a nivel de módulo: sobreviven al cambiar a otros módulos de la app y volver a Live Concert (0ms, sin pantalla de carga)
 const MODULE_PC_RAM_AUDIO_CACHE = new Map<string, PcRamCachedSongEntry>();
+const MODULE_RAW_LINEAR_AUDIO_CACHE = new Map<string, PcRawLinearSongEntry>();
 const MODULE_VOICE_CUE_BUFFERS: CueBuffersMap = {};
 const MODULE_VOICE_CUE_OFFSETS: CueOffsetsMap = {};
 const moduleLiveConcertSnapshot: {
@@ -163,11 +181,18 @@ const moduleLiveConcertSnapshot: {
   dirtyFromStudio: false,
 };
 
-function invalidateSongInModuleRamCache(songId: string) {
+function invalidateSongInModuleRamCache(songId: string, includeRaw = true) {
   if (!songId) return;
   for (const key of Array.from(MODULE_PC_RAM_AUDIO_CACHE.keys())) {
-    if (key.startsWith(`${songId}|`)) {
+    if (key.includes(`|${songId}|`) || key.startsWith(`${songId}|`)) {
       MODULE_PC_RAM_AUDIO_CACHE.delete(key);
+    }
+  }
+  if (includeRaw) {
+    for (const key of Array.from(MODULE_RAW_LINEAR_AUDIO_CACHE.keys())) {
+      if (key.includes(`|${songId}|`) || key.startsWith(`${songId}|`)) {
+        MODULE_RAW_LINEAR_AUDIO_CACHE.delete(key);
+      }
     }
   }
 }
@@ -177,6 +202,7 @@ if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
   try {
     const bgSyncChannel = new BroadcastChannel('tandu_stage_sync');
     bgSyncChannel.onmessage = (event) => {
+      if (event.data?.senderId === 'live_concert_local') return;
       const msgType = event.data?.type;
       const songId = event.data?.songId;
       if (
@@ -187,7 +213,7 @@ if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
       ) {
         moduleLiveConcertSnapshot.dirtyFromStudio = true;
         if (msgType === 'LIVE_MIX_EXPORTED' || msgType === 'PROMPTER_UPDATED') {
-          invalidateSongInModuleRamCache(songId);
+          invalidateSongInModuleRamCache(songId, msgType === 'LIVE_MIX_EXPORTED');
         }
       }
     };
@@ -217,6 +243,13 @@ function LiveConcertConsole() {
   >(null);
   const [isProjectorPopoverOpen, setIsProjectorPopoverOpen] = useState(false);
   const projectorPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [isArrangementPanelOpen, setIsArrangementPanelOpen] = useState(false);
+  const [isSavingArrangement, setIsSavingArrangement] = useState(false);
+  const [rawSourceMusicDurBySongId, setRawSourceMusicDurBySongId] = useState<Record<string, number>>({});
+  const rawSourceMusicDurBySongIdRef = useRef<Record<string, number>>({});
+  useEffect(() => {
+    rawSourceMusicDurBySongIdRef.current = rawSourceMusicDurBySongId;
+  }, [rawSourceMusicDurBySongId]);
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -429,6 +462,7 @@ function LiveConcertConsole() {
     setIsConcertMode((prev) => {
       const next = !prev;
       if (next) {
+        setIsArrangementPanelOpen(false);
         triggerStageOsd(
           'mode_on',
           'MODO CONCIERTO ARMADO',
@@ -637,6 +671,7 @@ function LiveConcertConsole() {
   const fohBufferRef = useRef<AudioBuffer | null>(null);
   const cueBufferRef = useRef<AudioBuffer | null>(null);
   const stemCacheRef = useRef<Map<string, DecodedStemBuffer[]>>(new Map());
+  const stemRawCacheRef = useRef<Map<string, DecodedStemBuffer[]>>(new Map());
   const stemInflightPromisesRef = useRef<Map<string, Promise<DecodedStemBuffer[]>>>(new Map());
   const activeStemsRef = useRef<DecodedStemBuffer[]>([]);
 
@@ -1364,6 +1399,9 @@ function LiveConcertConsole() {
         });
         prefetchedSongRef.current = null;
         pcRamAudioCacheRef.current.clear();
+        MODULE_RAW_LINEAR_AUDIO_CACHE.clear();
+        stemCacheRef.current.clear();
+        stemRawCacheRef.current.clear();
 
         const nextActive =
           updatedList.find((s) => s.id === prevSongSnap?.id) ||
@@ -1502,6 +1540,9 @@ function LiveConcertConsole() {
     try {
       prefetchedSongRef.current = null;
       pcRamAudioCacheRef.current.clear();
+      MODULE_RAW_LINEAR_AUDIO_CACHE.clear();
+      stemCacheRef.current.clear();
+      stemRawCacheRef.current.clear();
 
       const exportable = list.filter(
         (s) =>
@@ -1592,11 +1633,9 @@ function LiveConcertConsole() {
       }
 
       // Invalidar entradas en RAM para esta canción
-      for (const key of Array.from(pcRamAudioCacheRef.current.keys())) {
-        if (key.includes(`|${song.id}|`) || key.startsWith(`${song.id}|`)) {
-          pcRamAudioCacheRef.current.delete(key);
-        }
-      }
+      invalidateSongInModuleRamCache(song.id);
+      stemCacheRef.current.delete(song.id);
+      stemRawCacheRef.current.delete(song.id);
       if (prefetchedSongRef.current?.songId === song.id) {
         prefetchedSongRef.current = null;
       }
@@ -1689,6 +1728,7 @@ function LiveConcertConsole() {
     if (typeof BroadcastChannel === 'undefined') return;
     const bc = new BroadcastChannel('tandu_stage_sync');
     bc.onmessage = (event) => {
+      if (event.data?.senderId === 'live_concert_local') return;
       const msgType = event.data?.type;
       const incomingData = event.data?.prompter_data || event.data?.prompterData;
       if (
@@ -1700,7 +1740,7 @@ function LiveConcertConsole() {
       ) {
         const { songId } = event.data;
         if (msgType === 'LIVE_MIX_EXPORTED' || msgType === 'PROMPTER_UPDATED') {
-          invalidateSongInModuleRamCache(songId);
+          invalidateSongInModuleRamCache(songId, msgType === 'LIVE_MIX_EXPORTED');
           if (prefetchedSongRef.current?.songId === songId) {
             prefetchedSongRef.current = null;
           }
@@ -1829,18 +1869,46 @@ function LiveConcertConsole() {
     return () => window.removeEventListener('focus', onFocus);
   }, [currentSong?.id, isProjectorWindow]);
 
-  const loadSongStemsForMultitrack = async (songId: string): Promise<DecodedStemBuffer[]> => {
-    if (!audioCtxRef.current || !songId) return [];
+  const buildArrangedStemsFromRaw = (
+    ctx: AudioContext,
+    rawList: DecodedStemBuffer[],
+    songObj: any
+  ): DecodedStemBuffer[] => {
+    if (!songObj || rawList.length === 0 || !hasActiveLiveArrangement(songObj)) {
+      return rawList;
+    }
+    const maxStemDur = rawList.reduce((m, s) => Math.max(m, s.buffer.duration || 0), 0);
+    const compiled = compileLiveArrangement(songObj, maxStemDur > 0 ? maxStemDur : undefined, 0);
+    if (!compiled.isActive) return rawList;
+    return rawList.map((st) => ({
+      ...st,
+      buffer: assembleArrangedAudioBuffer(ctx, st.buffer, compiled, { preRollSec: 0 }),
+    }));
+  };
 
-    const cached = stemCacheRef.current.get(songId);
-    if (cached) {
+  const loadSongStemsForMultitrack = async (
+    songId: string,
+    targetSongOverride?: any
+  ): Promise<DecodedStemBuffer[]> => {
+    const ctx = audioCtxRef.current;
+    if (!ctx || !songId) return [];
+
+    const songObj =
+      targetSongOverride ||
+      songsRef.current.find((s) => s.id === songId) ||
+      (currentSongRef.current?.id === songId ? currentSongRef.current : null);
+
+    const cachedRaw = stemRawCacheRef.current.get(songId);
+    if (cachedRaw) {
+      const arranged = buildArrangedStemsFromRaw(ctx, cachedRaw, songObj);
+      stemCacheRef.current.set(songId, arranged);
       if (currentSongRef.current?.id === songId) {
-        activeStemsRef.current = cached;
+        activeStemsRef.current = arranged;
         setLoadedStemsSummary(
-          cached.map((st) => ({ id: st.id, name: st.name, group: st.group, volume: st.volume }))
+          arranged.map((st) => ({ id: st.id, name: st.name, group: st.group, volume: st.volume }))
         );
       }
-      return cached;
+      return arranged;
     }
 
     const inflight = stemInflightPromisesRef.current.get(songId);
@@ -1920,18 +1988,26 @@ function LiveConcertConsole() {
           })
         );
 
-        if (stemCacheRef.current.size >= 2) {
-          const oldestKey = stemCacheRef.current.keys().next().value;
-          if (oldestKey) stemCacheRef.current.delete(oldestKey);
+        if (stemRawCacheRef.current.size >= 2) {
+          const oldestKey = stemRawCacheRef.current.keys().next().value;
+          if (oldestKey) {
+            stemRawCacheRef.current.delete(oldestKey);
+            stemCacheRef.current.delete(oldestKey);
+          }
         }
-        stemCacheRef.current.set(songId, decodedList);
+        stemRawCacheRef.current.set(songId, decodedList);
+        const latestSongObj =
+          songsRef.current.find((s) => s.id === songId) ||
+          (currentSongRef.current?.id === songId ? currentSongRef.current : songObj);
+        const arrangedList = buildArrangedStemsFromRaw(ctx, decodedList, latestSongObj);
+        stemCacheRef.current.set(songId, arrangedList);
         if (currentSongRef.current?.id === songId) {
-          activeStemsRef.current = decodedList;
+          activeStemsRef.current = arrangedList;
           setLoadedStemsSummary(
-            decodedList.map((st) => ({ id: st.id, name: st.name, group: st.group, volume: st.volume }))
+            arrangedList.map((st) => ({ id: st.id, name: st.name, group: st.group, volume: st.volume }))
           );
         }
-        return decodedList;
+        return arrangedList;
       } catch (err) {
         console.warn('[LiveConcert] Error cargando stems multitrack:', err);
         if (currentSongRef.current?.id === songId) {
@@ -2008,6 +2084,25 @@ function LiveConcertConsole() {
     return `${mode}|${song?.id || ''}|${getSongCueSignature(song)}|${fohSig}|${cueSig}`;
   };
 
+  const getRawLinearCacheKey = (song: any, mode: 'LIVE' | 'REHEARSAL' = playbackModeRef.current): string => {
+    const fohSig = computeSongChannelSignature(song as PracticeSongItem, 'foh');
+    const cueSig = computeSongChannelSignature(song as PracticeSongItem, 'cue');
+    return `${mode}|${song?.id || ''}|${fohSig}|${cueSig}`;
+  };
+
+  const storeInRawLinearCache = (key: string, entry: PcRawLinearSongEntry) => {
+    if (!key) return;
+    if (MODULE_RAW_LINEAR_AUDIO_CACHE.has(key)) {
+      MODULE_RAW_LINEAR_AUDIO_CACHE.delete(key);
+    } else if (MODULE_RAW_LINEAR_AUDIO_CACHE.size >= 3) {
+      const oldestKey = MODULE_RAW_LINEAR_AUDIO_CACHE.keys().next().value;
+      if (oldestKey) {
+        MODULE_RAW_LINEAR_AUDIO_CACHE.delete(oldestKey);
+      }
+    }
+    MODULE_RAW_LINEAR_AUDIO_CACHE.set(key, entry);
+  };
+
   const storeInPcRamCache = (
     key: string,
     entry: PcRamCachedSongEntry
@@ -2037,11 +2132,11 @@ function LiveConcertConsole() {
     }
   };
 
-  const resolveBackupMp3Buffers = async (
+  const resolveRawBackupMp3Buffers = async (
     song: any,
     signal?: AbortSignal,
     onStatus?: (msg: string) => void
-  ): Promise<PcRamCachedSongEntry | null> => {
+  ): Promise<PcRawLinearSongEntry | null> => {
     const ctx = audioCtxRef.current;
     if (!ctx || !song?.id) return null;
 
@@ -2050,58 +2145,35 @@ function LiveConcertConsole() {
     if (!fohBytes || fohBytes.byteLength === 0) return null;
 
     onStatus?.(`Modo Respaldo Offline: Cargando "${song.title}" desde Memoria Local...`);
-    const wantsRamCue = shouldSynthesizeCueInRehearsalMp3Mode(
-      song,
-      Boolean(cueBytes && cueBytes.byteLength > 0)
-    );
-    if (wantsRamCue) {
-      await ensureLiveCueBuffersLoaded(ctx);
-    }
     if (signal?.aborted || !audioCtxRef.current) {
       wipeAudioArrayBufferInRam(fohBytes);
       wipeAudioArrayBufferInRam(cueBytes);
       return null;
     }
 
-    let decodedFoh: AudioBuffer;
-    let resolvedCue: { buffer: AudioBuffer; source: 'mix' | 'ram' } | null = null;
-
-    if (!wantsRamCue && cueBytes && cueBytes.byteLength > 0) {
-      const [fBuf, cBuf] = await Promise.all([
-        ctx.decodeAudioData(fohBytes.slice(0)),
-        ctx.decodeAudioData(cueBytes.slice(0)),
-      ]);
-      decodedFoh = fBuf;
-      resolvedCue = { buffer: cBuf, source: 'mix' };
-    } else {
-      decodedFoh = await ctx.decodeAudioData(fohBytes.slice(0));
-      if (!signal?.aborted && audioCtxRef.current) {
-        resolvedCue = await resolveCueBufferForSong(song, decodedFoh, null, true, 1);
-      }
-      if (!resolvedCue && cueBytes && cueBytes.byteLength > 0 && audioCtxRef.current) {
-        const cBuf = await ctx.decodeAudioData(cueBytes.slice(0));
-        resolvedCue = { buffer: cBuf, source: 'mix' };
-      }
+    const decodedFoh = await ctx.decodeAudioData(fohBytes.slice(0));
+    let decodedCue: AudioBuffer | null = null;
+    if (cueBytes && cueBytes.byteLength > 0 && !signal?.aborted && audioCtxRef.current) {
+      decodedCue = await ctx.decodeAudioData(cueBytes.slice(0)).catch(() => null);
     }
 
     wipeAudioArrayBufferInRam(fohBytes);
     wipeAudioArrayBufferInRam(cueBytes);
 
-    if (!resolvedCue) return null;
+    const preRollSec = resolveEffectivePreRoll(song);
     return {
-      fohBuffer: decodedFoh,
-      cueBuffer: resolvedCue.buffer,
-      cueSource: resolvedCue.source,
+      rawFohBuffer: decodedFoh,
+      rawCueBuffer: decodedCue,
       audioTier: 'mp3_failover',
+      rawSourceMusicDurationSec: resolveSourceMusicDurationSec(song, decodedFoh.duration, preRollSec),
     };
   };
 
   /**
-   * Motor dual resiliente LiveConcert:
+   * Motor dual resiliente LiveConcert + Compilador No Destructivo de Estructura En Vivo:
    * - `REHEARSAL` (Modo Práctica / In-Ear Wi-Fi): usa 100% MP3 de la Bóveda Local (`foh_mobile.mp3` + `cue_mobile.mp3`).
-   * - `LIVE` (Consola Vivo): prioriza WAV Master sin pérdida desde RAM o Stage Bunker (IndexedDB);
-   *   si no hay WAV local y se cae internet o falla la descarga, hace failover automático a la Bóveda Local MP3
-   *   para que el concierto jamás se detenga.
+   * - `LIVE` (Consola Vivo): prioriza WAV Master sin pérdida desde RAM o Stage Bunker (IndexedDB) con failover automático a MP3 local.
+   * - Mantiene intactos los buffers lineales en `MODULE_RAW_LINEAR_AUDIO_CACHE` para re-ensamblar arreglos en ~12 ms en RAM sin recargar disco/nube.
    */
   const resolveAndDecodeSongBuffers = async (
     song: any,
@@ -2120,220 +2192,284 @@ function LiveConcertConsole() {
       return ramCached;
     }
 
-    // RUTA 1: MODO EN VIVO (CONSOLA VIVO -> WAV puro en Bunker + Failover automático a MP3 local)
-    if (mode === 'LIVE') {
-      const wavFohUrl = song.foh_mix_url || song.foh_mobile_url;
-      const wavCueUrl = song.cue_mix_url || song.cue_mobile_url;
-      const wantsRamCue = !wavCueUrl || shouldSynthesizeLiveCueInRam(song);
-      const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const rawKey = getRawLinearCacheKey(song, mode);
+    let rawEntry = MODULE_RAW_LINEAR_AUDIO_CACHE.get(rawKey) || null;
+    if (rawEntry) {
+      MODULE_RAW_LINEAR_AUDIO_CACHE.delete(rawKey);
+      MODULE_RAW_LINEAR_AUDIO_CACHE.set(rawKey, rawEntry);
+    }
 
-      // Verificar primero si el WAV ya está en Stage Bunker en disco (0ms de red)
-      const localWavFoh = await readLiveWavChannelFromBunker({
-        songId: song.id,
-        channel: 'foh',
-        expectedSig: computeLiveWavChannelSig(song, 'foh'),
-        allowStaleWhenOffline: true,
-      });
+    // Obtener los AudioBuffer lineales fuente (desde caché RAM o desde Stage Bunker / Bóveda MP3 / Nube)
+    if (!rawEntry) {
+      if (mode === 'LIVE') {
+        const wavFohUrl = song.foh_mix_url || song.foh_mobile_url;
+        const wavCueUrl = song.cue_mix_url || song.cue_mobile_url;
+        const wantsRamCue = !wavCueUrl || shouldSynthesizeLiveCueInRam(song);
+        const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
 
-      if (!localWavFoh && isOfflineNow) {
-        const failover = await resolveBackupMp3Buffers(song, signal, onStatus);
-        if (failover) {
-          storeInPcRamCache(ramKey, failover);
-          return failover;
-        }
-        throw new Error('Sin conexión a internet y esta canción aún no fue guardada en el PC.');
-      }
+        const localWavFoh = await readLiveWavChannelFromBunker({
+          songId: song.id,
+          channel: 'foh',
+          expectedSig: computeLiveWavChannelSig(song, 'foh'),
+          allowStaleWhenOffline: true,
+        });
 
-      if (!wavFohUrl && !localWavFoh) {
-        const failover = await resolveBackupMp3Buffers(song, signal, onStatus);
-        if (failover) {
-          storeInPcRamCache(ramKey, failover);
-          return failover;
-        }
-        return null;
-      }
-
-      const hasLocalMp3Backup = Boolean(
-        pcVaultTracksBySongIdRef.current[song.id]?.hasFoh ||
-          (await readLocalTrackMeta(song.id))?.hasFoh
-      );
-
-      try {
-        onStatus?.(
-          localWavFoh
-            ? 'Cargando WAV sin pérdida desde Memoria Local del PC...'
-            : 'Descargando WAV sin pérdida para Consola En Vivo...'
-        );
-        const [fohArr] = await Promise.all([
-          localWavFoh
-            ? Promise.resolve(localWavFoh)
-            : fetchAndCacheLiveWavChannel({
-                song,
-                channel: 'foh',
-                url: wavFohUrl,
-                signal,
-                timeoutMs: hasLocalMp3Backup ? 8000 : 45000,
-              }),
-          wantsRamCue ? ensureLiveCueBuffersLoaded(ctx) : Promise.resolve(0),
-        ]);
-        if (signal?.aborted || !audioCtxRef.current) return null;
-
-        const decodedFoh = await decodeBufferWithPcmFallback(ctx, fohArr);
-        if (signal?.aborted || !audioCtxRef.current) return null;
-
-        let resolvedCue: { buffer: AudioBuffer; source: 'mix' | 'ram' } | null = null;
-        if (wantsRamCue) {
-          resolvedCue = await resolveCueBufferForSong(song, decodedFoh, null, true, 2);
-        }
-
-        if (!resolvedCue && wavCueUrl) {
+        if (!localWavFoh && isOfflineNow) {
+          rawEntry = await resolveRawBackupMp3Buffers(song, signal, onStatus);
+          if (!rawEntry) {
+            throw new Error('Sin conexión a internet y esta canción aún no fue guardada en el PC.');
+          }
+        } else if (!wavFohUrl && !localWavFoh) {
+          rawEntry = await resolveRawBackupMp3Buffers(song, signal, onStatus);
+          if (!rawEntry) return null;
+        } else {
+          const hasLocalMp3Backup = Boolean(
+            pcVaultTracksBySongIdRef.current[song.id]?.hasFoh ||
+              (await readLocalTrackMeta(song.id))?.hasFoh
+          );
           try {
-            const cueArr = await fetchAndCacheLiveWavChannel({
-              song,
-              channel: 'cue',
-              url: wavCueUrl,
-              signal,
-              timeoutMs: hasLocalMp3Backup ? 8000 : 45000,
-            });
+            onStatus?.(
+              localWavFoh
+                ? 'Cargando WAV sin pérdida desde Memoria Local del PC...'
+                : 'Descargando WAV sin pérdida para Consola En Vivo...'
+            );
+            const [fohArr] = await Promise.all([
+              localWavFoh
+                ? Promise.resolve(localWavFoh)
+                : fetchAndCacheLiveWavChannel({
+                    song,
+                    channel: 'foh',
+                    url: wavFohUrl,
+                    signal,
+                    timeoutMs: hasLocalMp3Backup ? 8000 : 45000,
+                  }),
+              wantsRamCue ? ensureLiveCueBuffersLoaded(ctx) : Promise.resolve(0),
+            ]);
             if (signal?.aborted || !audioCtxRef.current) return null;
-            const decodedCue = await decodeBufferWithPcmFallback(ctx, cueArr);
-            resolvedCue = await resolveCueBufferForSong(song, decodedFoh, decodedCue, false, 2);
-          } catch (cueErr: any) {
-            if (cueErr?.name === 'AbortError') throw cueErr;
-            // Si falla la descarga de CUE por caída de red, sintetizar click + voz guía en RAM si hay BPM
-            if (Number(song?.prompter_data?.bpm) > 0) {
-              resolvedCue = await resolveCueBufferForSong(song, decodedFoh, null, true, 2);
-            } else {
-              throw cueErr;
+
+            const decodedFoh = await decodeBufferWithPcmFallback(ctx, fohArr);
+            if (signal?.aborted || !audioCtxRef.current) return null;
+
+            let rawDecodedCue: AudioBuffer | null = null;
+            if (!wantsRamCue && wavCueUrl) {
+              try {
+                const cueArr = await fetchAndCacheLiveWavChannel({
+                  song,
+                  channel: 'cue',
+                  url: wavCueUrl,
+                  signal,
+                  timeoutMs: hasLocalMp3Backup ? 8000 : 45000,
+                });
+                if (signal?.aborted || !audioCtxRef.current) return null;
+                rawDecodedCue = await decodeBufferWithPcmFallback(ctx, cueArr);
+              } catch (cueErr: any) {
+                if (cueErr?.name === 'AbortError') throw cueErr;
+                rawDecodedCue = null;
+              }
             }
+
+            readLiveWavTrackMeta(song.id)
+              .then((meta) => {
+                if (meta) setPcWavTracksBySongId((prev) => ({ ...prev, [song.id]: meta }));
+              })
+              .catch(() => {});
+
+            const preRollSec = resolveEffectivePreRoll(song);
+            rawEntry = {
+              rawFohBuffer: decodedFoh,
+              rawCueBuffer: rawDecodedCue,
+              audioTier: 'wav_master',
+              rawSourceMusicDurationSec: resolveSourceMusicDurationSec(song, decodedFoh.duration, preRollSec),
+            };
+          } catch (wavErr: any) {
+            if (wavErr?.name === 'AbortError' || signal?.aborted) throw wavErr;
+            rawEntry = await resolveRawBackupMp3Buffers(song, signal, onStatus);
+            if (!rawEntry) throw wavErr;
+            console.warn('[LiveConcert] Failover automático a respaldo MP3 local:', song.title);
+          }
+        }
+      } else {
+        // RUTA 2: MODO ENSAYO / PRÁCTICA (MP3 1:1 con celulares In-Ear)
+        const cueSrc = resolvePreferredMp3Source(song as PracticeSongItem, 'cue');
+        const storedMeta =
+          (await readLocalTrackMeta(song.id)) ||
+          pcVaultTracksBySongIdRef.current[song.id];
+        const ev = evaluateSongVaultState(song as PracticeSongItem, storedMeta);
+
+        let fohBytes = await readDecryptedTrackArrayBuffer(song.id, 'foh');
+        let cueBytes = await readDecryptedTrackArrayBuffer(song.id, 'cue');
+
+        const wantsRamCueEarly = shouldSynthesizeCueInRehearsalMp3Mode(
+          song,
+          Boolean(cueSrc.url || (cueBytes && cueBytes.byteLength > 0))
+        );
+
+        const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+        const needsVaultDownload =
+          !fohBytes ||
+          (!isOfflineNow && ev.status === 'update_available') ||
+          (!isOfflineNow && !wantsRamCueEarly && cueSrc.url && (!cueBytes || ev.cueNeedsDownload));
+
+        if (needsVaultDownload) {
+          if (isOfflineNow) {
+            throw new Error(`Sin conexión y "${song.title}" aún no está guardada en el PC.`);
+          }
+          onStatus?.(
+            `Descargando MP3 de ensayo "${song.title}" en Memoria Local del PC...`
+          );
+          const [updatedMeta] = await Promise.all([
+            ensureSongMp3CachedInDevice({
+              song: song as PracticeSongItem,
+              includeCue: true,
+              signal,
+              onProgress: (msg) => {
+                if (msg) onStatus?.(msg);
+              },
+            }),
+            wantsRamCueEarly ? ensureLiveCueBuffersLoaded(ctx) : Promise.resolve(0),
+          ]);
+          if (signal?.aborted) return null;
+          setPcVaultTracksBySongId((prev) => ({
+            ...prev,
+            [song.id]: updatedMeta,
+          }));
+          fohBytes = await readDecryptedTrackArrayBuffer(song.id, 'foh');
+          cueBytes = await readDecryptedTrackArrayBuffer(song.id, 'cue');
+        } else {
+          onStatus?.('Preparando MP3 de ensayo desde Memoria Local del PC (1:1 In-Ear)...');
+          if (wantsRamCueEarly) {
+            await ensureLiveCueBuffersLoaded(ctx);
           }
         }
 
-        if (!resolvedCue) {
-          throw new Error('No se pudo preparar el canal CUE WAV de músicos.');
+        if (signal?.aborted || !audioCtxRef.current || !fohBytes) return null;
+
+        const decodedFoh = await ctx.decodeAudioData(fohBytes.slice(0));
+        let rawDecodedCue: AudioBuffer | null = null;
+        if (cueBytes && cueBytes.byteLength > 0 && !signal?.aborted && audioCtxRef.current) {
+          rawDecodedCue = await ctx.decodeAudioData(cueBytes.slice(0)).catch(() => null);
         }
 
-        readLiveWavTrackMeta(song.id)
-          .then((meta) => {
-            if (meta) setPcWavTracksBySongId((prev) => ({ ...prev, [song.id]: meta }));
-          })
-          .catch(() => {});
+        wipeAudioArrayBufferInRam(fohBytes);
+        wipeAudioArrayBufferInRam(cueBytes);
 
-        const result: PcRamCachedSongEntry = {
-          fohBuffer: decodedFoh,
-          cueBuffer: resolvedCue.buffer,
-          cueSource: resolvedCue.source,
-          audioTier: 'wav_master',
+        const preRollSec = resolveEffectivePreRoll(song);
+        rawEntry = {
+          rawFohBuffer: decodedFoh,
+          rawCueBuffer: rawDecodedCue,
+          audioTier: 'mp3_rehearsal',
+          rawSourceMusicDurationSec: resolveSourceMusicDurationSec(song, decodedFoh.duration, preRollSec),
         };
-        storeInPcRamCache(ramKey, result);
-        return result;
-      } catch (wavErr: any) {
-        if (wavErr?.name === 'AbortError' || signal?.aborted) throw wavErr;
-        // Failover transparente hacia Bóveda Local MP3 ante cualquier corte de internet
-        const failover = await resolveBackupMp3Buffers(song, signal, onStatus);
-        if (failover) {
-          console.warn('[LiveConcert] Failover automático a respaldo MP3 local:', song.title);
-          storeInPcRamCache(ramKey, failover);
-          return failover;
-        }
-        throw wavErr;
+      }
+
+      if (rawEntry) {
+        storeInRawLinearCache(rawKey, rawEntry);
       }
     }
 
-    // RUTA 2: MODO ENSAYO / PRÁCTICA (MP3 1:1 con celulares In-Ear)
-    const cueSrc = resolvePreferredMp3Source(song as PracticeSongItem, 'cue');
-    const storedMeta =
-      (await readLocalTrackMeta(song.id)) ||
-      pcVaultTracksBySongIdRef.current[song.id];
-    const ev = evaluateSongVaultState(song as PracticeSongItem, storedMeta);
+    if (!rawEntry || signal?.aborted || !audioCtxRef.current) return null;
 
-    let fohBytes = await readDecryptedTrackArrayBuffer(song.id, 'foh');
-    let cueBytes = await readDecryptedTrackArrayBuffer(song.id, 'cue');
-
-    const wantsRamCueEarly = shouldSynthesizeCueInRehearsalMp3Mode(
-      song,
-      Boolean(cueSrc.url || (cueBytes && cueBytes.byteLength > 0))
-    );
-
-    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
-    const needsVaultDownload =
-      !fohBytes ||
-      (!isOfflineNow && ev.status === 'update_available') ||
-      (!isOfflineNow && !wantsRamCueEarly && cueSrc.url && (!cueBytes || ev.cueNeedsDownload));
-
-    if (needsVaultDownload) {
-      if (isOfflineNow) {
-        throw new Error(`Sin conexión y "${song.title}" aún no está guardada en el PC.`);
-      }
-      onStatus?.(
-        `Descargando MP3 de ensayo "${song.title}" en Memoria Local del PC...`
+    if (song.id) {
+      setRawSourceMusicDurBySongId((prev) =>
+        prev[song.id] === rawEntry!.rawSourceMusicDurationSec
+          ? prev
+          : { ...prev, [song.id]: rawEntry!.rawSourceMusicDurationSec }
       );
-      const [updatedMeta] = await Promise.all([
-        ensureSongMp3CachedInDevice({
-          song: song as PracticeSongItem,
-          includeCue: true,
-          signal,
-          onProgress: (msg) => {
-            if (msg) onStatus?.(msg);
-          },
-        }),
-        wantsRamCueEarly ? ensureLiveCueBuffersLoaded(ctx) : Promise.resolve(0),
-      ]);
-      if (signal?.aborted) return null;
-      setPcVaultTracksBySongId((prev) => ({
-        ...prev,
-        [song.id]: updatedMeta,
-      }));
-      fohBytes = await readDecryptedTrackArrayBuffer(song.id, 'foh');
-      cueBytes = await readDecryptedTrackArrayBuffer(song.id, 'cue');
-    } else {
-      onStatus?.('Preparando MP3 de ensayo desde Memoria Local del PC (1:1 In-Ear)...');
-      if (wantsRamCueEarly) {
-        await ensureLiveCueBuffersLoaded(ctx);
-      }
     }
 
-    if (signal?.aborted || !audioCtxRef.current || !fohBytes) return null;
-
-    const wantsRamCue = shouldSynthesizeCueInRehearsalMp3Mode(
+    const preRollSec = resolveEffectivePreRoll(song);
+    const lyricMap = resolveLyricsTimeMapping(song);
+    const compiled = compileLiveArrangement(
       song,
-      Boolean(cueBytes && cueBytes.byteLength > 0)
+      rawEntry.rawSourceMusicDurationSec,
+      lyricMap.lyricReferencePreRollSec
     );
 
-    let decodedFoh: AudioBuffer;
-    let resolvedCue: { buffer: AudioBuffer; source: 'mix' | 'ram' } | null = null;
+    // Camino A: Arreglo En Vivo activo -> ensamblar PCM en RAM (~12ms) + Voz Guía predictiva 1 compás antes de cada salto
+    if (compiled.isActive) {
+      onStatus?.('Ensamblando estructura en vivo en RAM (cero cortes)...');
+      const arrangedFoh = assembleArrangedAudioBuffer(ctx, rawEntry.rawFohBuffer, compiled, {
+        preRollSec,
+      });
+      const outChannels: 1 | 2 =
+        rawEntry.audioTier === 'wav_master' && mode === 'LIVE' ? 2 : 1;
 
-    if (!wantsRamCue && cueBytes) {
-      // Mismo camino exacto que MobileInEar: decodificación paralela directa de foh_mobile.mp3 + cue_mobile.mp3
-      const [fBuf, cBuf] = await Promise.all([
-        ctx.decodeAudioData(fohBytes.slice(0)),
-        ctx.decodeAudioData(cueBytes.slice(0)),
-      ]);
-      decodedFoh = fBuf;
-      resolvedCue = { buffer: cBuf, source: 'mix' };
-    } else {
-      decodedFoh = await ctx.decodeAudioData(fohBytes.slice(0));
-      if (!signal?.aborted && audioCtxRef.current) {
-        resolvedCue = await resolveCueBufferForSong(song, decodedFoh, null, true, 1);
+      const arrangedSongForCue = {
+        ...song,
+        prompter_data: compiled.projectedPrompterData,
+      };
+      let resolvedCue = await resolveCueBufferForSong(
+        arrangedSongForCue,
+        arrangedFoh,
+        null,
+        true,
+        outChannels
+      );
+
+      if (!resolvedCue && rawEntry.rawCueBuffer) {
+        const arrangedCue = assembleArrangedAudioBuffer(ctx, rawEntry.rawCueBuffer, compiled, {
+          preRollSec,
+        });
+        resolvedCue = { buffer: arrangedCue, source: 'mix' };
       }
-      if (!resolvedCue && cueBytes && audioCtxRef.current) {
-        const cBuf = await ctx.decodeAudioData(cueBytes.slice(0));
-        resolvedCue = { buffer: cBuf, source: 'mix' };
+
+      if (!resolvedCue) {
+        throw new Error('No se pudo preparar el canal CUE del arreglo en vivo.');
       }
+
+      const arrangedResult: PcRamCachedSongEntry = {
+        fohBuffer: arrangedFoh,
+        cueBuffer: resolvedCue.buffer,
+        cueSource: resolvedCue.source,
+        audioTier: rawEntry.audioTier,
+      };
+      storeInPcRamCache(ramKey, arrangedResult);
+      return arrangedResult;
     }
 
-    wipeAudioArrayBufferInRam(fohBytes);
-    wipeAudioArrayBufferInRam(cueBytes);
+    // Camino B: Estructura Original Lineal (1:1)
+    let resolvedCue: { buffer: AudioBuffer; source: 'mix' | 'ram' } | null = null;
+    if (rawEntry.audioTier === 'wav_master' && mode === 'LIVE') {
+      const wavCueUrl = song.cue_mix_url || song.cue_mobile_url;
+      const wantsRamCue = !wavCueUrl || shouldSynthesizeLiveCueInRam(song);
+      if (wantsRamCue) {
+        resolvedCue = await resolveCueBufferForSong(song, rawEntry.rawFohBuffer, null, true, 2);
+      } else {
+        resolvedCue = await resolveCueBufferForSong(song, rawEntry.rawFohBuffer, rawEntry.rawCueBuffer, false, 2);
+      }
+      if (!resolvedCue && Number(song?.prompter_data?.bpm) > 0) {
+        resolvedCue = await resolveCueBufferForSong(song, rawEntry.rawFohBuffer, null, true, 2);
+      }
+    } else {
+      const wantsRamCue = shouldSynthesizeCueInRehearsalMp3Mode(
+        song,
+        Boolean(rawEntry.rawCueBuffer)
+      );
+      if (!wantsRamCue && rawEntry.rawCueBuffer) {
+        resolvedCue = { buffer: rawEntry.rawCueBuffer, source: 'mix' };
+      } else {
+        resolvedCue = await resolveCueBufferForSong(
+          song,
+          rawEntry.rawFohBuffer,
+          rawEntry.rawCueBuffer,
+          true,
+          1
+        );
+        if (!resolvedCue && rawEntry.rawCueBuffer) {
+          resolvedCue = { buffer: rawEntry.rawCueBuffer, source: 'mix' };
+        }
+      }
+    }
 
     if (!resolvedCue) {
       throw new Error('No se pudo preparar el canal CUE de músicos.');
     }
 
     const result: PcRamCachedSongEntry = {
-      fohBuffer: decodedFoh,
+      fohBuffer: rawEntry.rawFohBuffer,
       cueBuffer: resolvedCue.buffer,
       cueSource: resolvedCue.source,
-      audioTier: 'mp3_rehearsal',
+      audioTier: rawEntry.audioTier,
     };
     storeInPcRamCache(ramKey, result);
     return result;
@@ -2482,7 +2618,7 @@ function LiveConcertConsole() {
         routingModeRef.current === 'MultiChannel' &&
         multiChannelPatchRef.current.consoleBusMode === 'multitrack_stems'
       ) {
-        await loadSongStemsForMultitrack(song.id);
+        await loadSongStemsForMultitrack(song.id, song);
         if (loadRequestIdRef.current !== reqId) return;
       }
 
@@ -2557,7 +2693,7 @@ function LiveConcertConsole() {
         multiChannelPatchRef.current.consoleBusMode === 'multitrack_stems'
       ) {
         setLoadStatus('Cargando stems discretos multicanal para consola...');
-        await loadSongStemsForMultitrack(song.id);
+        await loadSongStemsForMultitrack(song.id, song);
         if (loadRequestIdRef.current !== reqId) return;
       }
 
@@ -3502,7 +3638,140 @@ function LiveConcertConsole() {
     return `${isNeg ? '-' : ''}${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}.${ms.toString().padStart(2, '0')}`;
   };
 
-  const songSections = currentSong?.prompter_data?.sections || [];
+  const rawSourceMusicDur = useMemo(() => {
+    if (!currentSong) return 0;
+    const fromRam = rawSourceMusicDurBySongId[currentSong.id];
+    if (typeof fromRam === 'number' && fromRam > 0) return fromRam;
+    return resolveSourceMusicDurationSec(currentSong);
+  }, [currentSong, rawSourceMusicDurBySongId]);
+
+  const lyricMapping = useMemo(() => resolveLyricsTimeMapping(currentSong), [currentSong]);
+
+  const compiledCurrentArrangement = useMemo(
+    () =>
+      compileLiveArrangement(
+        currentSong,
+        rawSourceMusicDur > 0 ? rawSourceMusicDur : undefined,
+        lyricMapping.lyricReferencePreRollSec
+      ),
+    [currentSong, rawSourceMusicDur, lyricMapping.lyricReferencePreRollSec]
+  );
+
+  const effectivePrompterData = compiledCurrentArrangement.isActive
+    ? compiledCurrentArrangement.projectedPrompterData
+    : currentSong?.prompter_data;
+
+  const handleApplyLiveArrangement = useCallback(
+    async (
+      nextConfig: SongArrangementConfig,
+      opts?: { persist?: boolean; toastMsg?: string }
+    ) => {
+      const target = currentSongRef.current;
+      if (!target?.id || isConcertModeRef.current) return;
+
+      pauseRef.current(true);
+      setIsVamping(false);
+      vampRangeRef.current = { active: false, start: 0, end: 0 };
+
+      const nowIso = new Date().toISOString();
+      const stabilizedSections = ensureSectionsHaveStableIds(target.prompter_data?.sections || []);
+      const normalizedConfig: SongArrangementConfig = {
+        ...nextConfig,
+        sourceMusicDurationSec:
+          rawSourceMusicDurBySongIdRef.current[target.id] ||
+          nextConfig.sourceMusicDurationSec ||
+          resolveSourceMusicDurationSec(target),
+        updatedAt: nowIso,
+      };
+
+      const updatedSong = {
+        ...target,
+        prompter_data: {
+          ...(target.prompter_data || {}),
+          sections: stabilizedSections,
+          arrangement: normalizedConfig,
+          sectionsUpdatedAt: nowIso,
+        },
+      };
+
+      currentSongRef.current = updatedSong;
+      setSongs((prev) => prev.map((s) => (s.id === updatedSong.id ? updatedSong : s)));
+
+      // Persistir inmediatamente en Stage Bunker IndexedDB (0ms offline-first)
+      void upsertSingleLiveSongInBunker(updatedSong);
+
+      // Re-ensamblar buffer FOH/Stems + Voz Guía predictiva desde RAM (~12ms) sin tocar nube/disco
+      await loadSongAudio(updatedSong, false);
+
+      // Emitir sincronización local entre pestañas
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          const bc = new BroadcastChannel('tandu_stage_sync');
+          bc.postMessage({
+            senderId: 'live_concert_local',
+            type: 'PROMPTER_UPDATED',
+            songId: updatedSong.id,
+            prompterData: updatedSong.prompter_data,
+            prompter_data: updatedSong.prompter_data,
+          });
+          bc.close();
+        }
+      } catch {}
+
+      if (opts?.toastMsg) {
+        setSyncFeedback(opts.toastMsg);
+        setTimeout(() => setSyncFeedback(null), 2600);
+      }
+
+      if (opts?.persist && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        setIsSavingArrangement(true);
+        try {
+          const { data: remoteRow } = await supabase
+            .from('songs')
+            .select('prompter_data')
+            .eq('id', updatedSong.id)
+            .single();
+          const remotePd = remoteRow?.prompter_data || {};
+          const mergedPrompter = {
+            ...remotePd,
+            sections: ensureSectionsHaveStableIds(remotePd.sections || stabilizedSections),
+            arrangement: normalizedConfig,
+            sectionsUpdatedAt: nowIso,
+          };
+          const { error } = await supabase
+            .from('songs')
+            .update({ prompter_data: mergedPrompter })
+            .eq('id', updatedSong.id);
+          if (!error) {
+            const finalMergedSong = { ...updatedSong, prompter_data: mergedPrompter };
+            currentSongRef.current = finalMergedSong;
+            setSongs((prev) => prev.map((s) => (s.id === updatedSong.id ? finalMergedSong : s)));
+            void upsertSingleLiveSongInBunker(finalMergedSong);
+          }
+        } catch (err) {
+          console.warn('[LiveConcert] Guardado offline de estructura (sincronización pendiente):', err);
+        } finally {
+          setIsSavingArrangement(false);
+        }
+      }
+    },
+    []
+  );
+
+  const handleAuditionArrangementSeam = useCallback(
+    (virtualSeamSec: number, barDurSec: number) => {
+      const targetStart = Math.max(0, virtualSeamSec - Math.max(1.5, barDurSec * 2));
+      seekTo(targetStart);
+      if (!isPlayingRef.current) {
+        window.setTimeout(() => {
+          playRef.current();
+        }, 40);
+      }
+    },
+    []
+  );
+
+  const songSections = effectivePrompterData?.sections || [];
   const playbackBounds = resolveEffectivePlaybackBounds(currentSong, totalDuration);
   const activePreRoll = playbackBounds.preRollSec;
   const activePreRollBars = resolveEffectivePreRollBars(currentSong);
@@ -3513,12 +3782,11 @@ function LiveConcertConsole() {
     currentSong && totalDuration > 0
       ? Math.max(0, Math.min(100, ((sliderVisualValue + activePreRoll) / sliderTotalSpan) * 100))
       : 0;
-  const lyricMapping = resolveLyricsTimeMapping(currentSong);
   const syncedLyricTime = currentTime + lyricMapping.lyricReferencePreRollSec;
   const syncedLyricFirstBeatOffset =
-    (Number(currentSong?.prompter_data?.firstBeatOffset) || 0) + lyricMapping.lyricReferencePreRollSec;
-  const syncedLyricBeatTimes = Array.isArray(currentSong?.prompter_data?.beatTimes)
-    ? currentSong.prompter_data.beatTimes.map((t: number) => Number(t) + lyricMapping.lyricReferencePreRollSec)
+    (Number(effectivePrompterData?.firstBeatOffset) || 0) + lyricMapping.lyricReferencePreRollSec;
+  const syncedLyricBeatTimes = Array.isArray(effectivePrompterData?.beatTimes)
+    ? effectivePrompterData.beatTimes.map((t: number) => Number(t) + lyricMapping.lyricReferencePreRollSec)
     : undefined;
 
   return (
@@ -4454,6 +4722,14 @@ function LiveConcertConsole() {
                           Lyrics
                         </span>
                       )}
+                      {hasActiveLiveArrangement(s) && (
+                        <span
+                          className="text-[9px] px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 font-extrabold uppercase tracking-wide flex items-center gap-0.5 shadow-xs"
+                          title="Esta canción tiene un Arreglo de Estructura En Vivo activo"
+                        >
+                          <Layers size={8} /> Arreglo
+                        </span>
+                      )}
                       {s.prompter_data?.bpm && (
                         <span
                           className="text-[9.5px] font-mono font-bold tabular-nums"
@@ -4679,10 +4955,10 @@ function LiveConcertConsole() {
                   const nextSec = songSections[sIdx + 1];
                   const secEnd = (typeof sec.duration === 'number' && sec.duration > 0) ? sec.time + sec.duration : (nextSec ? nextSec.time : totalDuration);
                   const isSecActive = currentTime >= sec.time && currentTime < secEnd;
-                  const secStyle = getSectionSolidStyle(sec.name || sec.section || '');
+                  const secStyle = getSectionSolidStyle(sec.baseName || sec.name || sec.section || '');
                   return (
                     <button
-                      key={sIdx}
+                      key={sec.id || sIdx}
                       onClick={(e) => {
                         (e.currentTarget as HTMLElement)?.blur();
                         seekTo(sec.time);
@@ -4696,9 +4972,41 @@ function LiveConcertConsole() {
                     >
                       <span className="text-[10px]">{secStyle.emoji}</span>
                       <span>{sec.name || sec.section}</span>
+                      {sec.isRepeatedOccurrence && (
+                        <Repeat size={10} className="opacity-85 shrink-0" />
+                      )}
                     </button>
                   );
                 })
+              )}
+              {currentSong && (
+                <button
+                  type="button"
+                  disabled={isConcertMode}
+                  onClick={(e) => {
+                    (e.currentTarget as HTMLElement)?.blur();
+                    setIsArrangementPanelOpen((v) => !v);
+                  }}
+                  className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1 transition-all shrink-0 ml-1 border ${
+                    isConcertMode
+                      ? 'bg-zinc-100 text-zinc-400 border-zinc-200 cursor-not-allowed opacity-60'
+                      : isArrangementPanelOpen
+                      ? 'bg-zinc-900 text-white border-zinc-900 shadow-xs cursor-pointer'
+                      : compiledCurrentArrangement.isActive
+                      ? 'bg-rose-600 text-white border-rose-700 hover:bg-rose-500 shadow-xs cursor-pointer'
+                      : 'bg-white hover:bg-zinc-100 text-slate-800 border-[#C6DAF3] cursor-pointer shadow-2xs'
+                  }`}
+                  title={
+                    isConcertMode
+                      ? 'Edición de estructura bloqueada mientras MODO CONCIERTO está activo'
+                      : 'Ordenar o repetir secciones (Puente, Coro, etc.) sin modificar el audio original'
+                  }
+                >
+                  <Layers size={11} />
+                  <span>
+                    {compiledCurrentArrangement.isActive ? 'Estructura Activa' : 'Ordenar / Repetir'}
+                  </span>
+                </button>
               )}
               {isVamping && (
                 <button
@@ -4952,6 +5260,27 @@ function LiveConcertConsole() {
             </div>
           </div>
 
+          <LiveArrangementPanel
+            isOpen={isArrangementPanelOpen && !isConcertMode}
+            onClose={() => setIsArrangementPanelOpen(false)}
+            song={currentSong}
+            compiled={compiledCurrentArrangement}
+            rawSourceMusicDurationSec={rawSourceMusicDur}
+            currentTimeSec={currentTime}
+            isPlaying={isPlaying}
+            isSaving={isSavingArrangement}
+            isOnline={isOnline}
+            onApplyArrangement={(nextCfg, opts) => void handleApplyLiveArrangement(nextCfg, opts)}
+            onAuditionSeam={handleAuditionArrangementSeam}
+            onJumpToVirtualTime={(vt) => seekTo(vt)}
+            onOpenStudioPrompter={() => {
+              if (currentSong?.id) {
+                sessionStorage.setItem('tandu_active_song_id', currentSong.id);
+              }
+              navigate('/editor');
+            }}
+          />
+
           <div className="flex-1 p-4 overflow-hidden flex flex-col relative">
             {currentSong ? (
               viewMode === 'dual' ? (
@@ -4964,13 +5293,13 @@ function LiveConcertConsole() {
                       preRollDuration={activePreRoll}
                       preRollBars={activePreRollBars}
                       lyricsTimeOffset={lyricMapping.prompterLyricsOffsetSec}
-                      bpm={currentSong.prompter_data?.bpm || 0}
-                      timeSignature={currentSong.prompter_data?.timeSignature}
-                      baseOffset={currentSong.prompter_data?.firstBeatOffset}
-                      beatTimes={currentSong.prompter_data?.beatTimes}
-                      chords={currentSong.prompter_data?.chords || []}
-                      sections={currentSong.prompter_data?.sections || []}
-                      lyrics={currentSong.prompter_data?.lyrics || []}
+                      bpm={effectivePrompterData?.bpm || 0}
+                      timeSignature={effectivePrompterData?.timeSignature}
+                      baseOffset={effectivePrompterData?.firstBeatOffset}
+                      beatTimes={effectivePrompterData?.beatTimes}
+                      chords={effectivePrompterData?.chords || []}
+                      sections={effectivePrompterData?.sections || []}
+                      lyrics={effectivePrompterData?.lyrics || []}
                       isVamping={isVamping}
                       onVampTrigger={handleToggleVampSection}
                       onSeek={(t) => seekTo(t)}
@@ -4982,13 +5311,13 @@ function LiveConcertConsole() {
                     <div className="flex-1 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-black relative">
                       <LyricVisualizer
                         currentTime={syncedLyricTime}
-                        lyrics={currentSong.prompter_data?.lyrics || []}
+                        lyrics={effectivePrompterData?.lyrics || []}
                         isPlaying={isPlaying}
-                        settings={currentSong.prompter_data?.lyric_settings}
-                        bpm={currentSong.prompter_data?.bpm || 120}
+                        settings={effectivePrompterData?.lyric_settings}
+                        bpm={effectivePrompterData?.bpm || 120}
                         firstBeatOffset={syncedLyricFirstBeatOffset}
                         beatTimes={syncedLyricBeatTimes}
-                        background={currentSong.prompter_data?.background}
+                        background={effectivePrompterData?.background}
                       />
                     </div>
                   ) : (
@@ -5032,13 +5361,13 @@ function LiveConcertConsole() {
                     preRollDuration={activePreRoll}
                     preRollBars={activePreRollBars}
                     lyricsTimeOffset={lyricMapping.prompterLyricsOffsetSec}
-                    bpm={currentSong.prompter_data?.bpm || 0}
-                    timeSignature={currentSong.prompter_data?.timeSignature}
-                    baseOffset={currentSong.prompter_data?.firstBeatOffset}
-                    beatTimes={currentSong.prompter_data?.beatTimes}
-                    chords={currentSong.prompter_data?.chords || []}
-                    sections={currentSong.prompter_data?.sections || []}
-                    lyrics={currentSong.prompter_data?.lyrics || []}
+                    bpm={effectivePrompterData?.bpm || 0}
+                    timeSignature={effectivePrompterData?.timeSignature}
+                    baseOffset={effectivePrompterData?.firstBeatOffset}
+                    beatTimes={effectivePrompterData?.beatTimes}
+                    chords={effectivePrompterData?.chords || []}
+                    sections={effectivePrompterData?.sections || []}
+                    lyrics={effectivePrompterData?.lyrics || []}
                     isVamping={isVamping}
                     onVampTrigger={handleToggleVampSection}
                     onSeek={(t) => seekTo(t)}
@@ -5050,13 +5379,13 @@ function LiveConcertConsole() {
                   {currentHasLyrics ? (
                     <LyricVisualizer
                       currentTime={syncedLyricTime}
-                      lyrics={currentSong.prompter_data?.lyrics || []}
+                      lyrics={effectivePrompterData?.lyrics || []}
                       isPlaying={isPlaying}
-                      settings={currentSong.prompter_data?.lyric_settings}
-                      bpm={currentSong.prompter_data?.bpm || 120}
+                      settings={effectivePrompterData?.lyric_settings}
+                      bpm={effectivePrompterData?.bpm || 120}
                       firstBeatOffset={syncedLyricFirstBeatOffset}
                       beatTimes={syncedLyricBeatTimes}
-                      background={currentSong.prompter_data?.background}
+                      background={effectivePrompterData?.background}
                     />
                   ) : (
                     <div className="h-full w-full bg-white flex flex-col items-center justify-center p-8 text-center">

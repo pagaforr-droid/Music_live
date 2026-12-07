@@ -30,7 +30,15 @@ import {
   resolveEffectivePlaybackBounds,
   resolveEffectivePreRoll,
   resolveLyricsTimeMapping,
+  synthesizeLiveCueBuffer,
 } from '../utils/cueEngine';
+import {
+  assembleArrangedAudioBuffer,
+  compileLiveArrangement,
+  computeArrangementSignature,
+  resolveSourceMusicDurationSec,
+} from '../utils/arrangementEngine';
+import { loadCueBuffersWithLocalBunker } from '../services/liveStageLocalBunker';
 import {
   type LocalMp3TrackMeta,
   type PracticeCatalogSnapshot,
@@ -213,6 +221,7 @@ export default function MusicianPracticePlayer() {
   const cueSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const decodedCacheRef = useRef<{
     songId: string;
+    arrSig: string;
     fohBuffer: AudioBuffer;
     cueBuffer: AudioBuffer | null;
   } | null>(null);
@@ -395,6 +404,18 @@ export default function MusicianPracticePlayer() {
 
   const preRollSec = useMemo(() => resolveEffectivePreRoll(currentSong), [currentSong]);
   const visualTime = globalTime - preRollSec;
+  const lyricMapping = useMemo(() => resolveLyricsTimeMapping(currentSong), [currentSong]);
+
+  const effectivePracticePrompterData = useMemo(() => {
+    if (!currentSong) return null;
+    const srcDur = resolveSourceMusicDurationSec(currentSong);
+    const compiled = compileLiveArrangement(
+      currentSong,
+      srcDur,
+      lyricMapping.lyricReferencePreRollSec
+    );
+    return compiled.isActive ? compiled.projectedPrompterData : currentSong.prompter_data;
+  }, [currentSong, lyricMapping.lyricReferencePreRollSec]);
 
   const waveformBars = useMemo(
     () => buildDeterministicBars(currentSong?.id || 'tandu-default', 46),
@@ -402,8 +423,8 @@ export default function MusicianPracticePlayer() {
   );
 
   const normalizedSections = useMemo<NormalizedSection[]>(() => {
-    const rawSections = Array.isArray(currentSong?.prompter_data?.sections)
-      ? currentSong!.prompter_data.sections
+    const rawSections = Array.isArray(effectivePracticePrompterData?.sections)
+      ? effectivePracticePrompterData.sections
       : [];
     if (rawSections.length === 0) return [];
 
@@ -416,9 +437,12 @@ export default function MusicianPracticePlayer() {
     return sorted.map((sec: any, idx: number) => {
       const musTime = Math.max(0, Number(sec.time) || 0);
       const gStart = preRollSec + musTime;
+      const explicitDur = typeof sec.duration === 'number' && sec.duration > 0 ? sec.duration : null;
       const nextSec = sorted[idx + 1];
       const gEnd = nextSec
         ? Math.max(gStart + 0.5, preRollSec + Math.max(0, Number(nextSec.time) || 0))
+        : explicitDur !== null
+        ? Math.max(gStart + 0.5, gStart + explicitDur)
         : effectiveEnd;
 
       return {
@@ -429,7 +453,7 @@ export default function MusicianPracticePlayer() {
         globalEnd: gEnd,
       };
     });
-  }, [currentSong, duration, preRollSec]);
+  }, [effectivePracticePrompterData, duration, preRollSec]);
 
   useEffect(() => {
     if (loopSectionIndex === null || !normalizedSections[loopSectionIndex]) {
@@ -450,24 +474,23 @@ export default function MusicianPracticePlayer() {
   }, [globalTime, normalizedSections]);
 
   const chordsList = useMemo(() => {
-    const raw = Array.isArray(currentSong?.prompter_data?.chords)
-      ? currentSong!.prompter_data.chords
+    const raw = Array.isArray(effectivePracticePrompterData?.chords)
+      ? effectivePracticePrompterData.chords
       : [];
     return [...raw]
       .filter((c: any) => c && c.chord)
       .sort((a: any, b: any) => Number(a.time || 0) - Number(b.time || 0));
-  }, [currentSong]);
+  }, [effectivePracticePrompterData]);
 
   const lyricsList = useMemo(() => {
-    const raw = Array.isArray(currentSong?.prompter_data?.lyrics)
-      ? currentSong!.prompter_data.lyrics
+    const raw = Array.isArray(effectivePracticePrompterData?.lyrics)
+      ? effectivePracticePrompterData.lyrics
       : [];
     return [...raw]
       .filter((l: any) => l && typeof l.text === 'string' && l.text.trim())
       .sort((a: any, b: any) => Number(a.time || 0) - Number(b.time || 0));
-  }, [currentSong]);
+  }, [effectivePracticePrompterData]);
 
-  const lyricMapping = useMemo(() => resolveLyricsTimeMapping(currentSong), [currentSong]);
   const currentLyricTime = Math.max(0, visualTime + lyricMapping.lyricReferencePreRollSec);
 
   const activeChordIndex = useMemo(() => {
@@ -692,9 +715,19 @@ export default function MusicianPracticePlayer() {
         );
       }
 
-      // Si ya tenemos el AudioBuffer PCM en RAM para la canción activa, reutilizar sin tocar disco ni red
+      const expectedArrSig = computeArrangementSignature(
+        song?.prompter_data?.arrangement,
+        song?.prompter_data?.sections
+      );
+
+      // Si ya tenemos el AudioBuffer PCM en RAM para la canción activa (y mismo arreglo), reutilizar sin tocar disco ni red
       const cachedMem = decodedCacheRef.current;
-      if (cachedMem && cachedMem.songId === song.id && (!needCue || cachedMem.cueBuffer)) {
+      if (
+        cachedMem &&
+        cachedMem.songId === song.id &&
+        cachedMem.arrSig === expectedArrSig &&
+        (!needCue || cachedMem.cueBuffer)
+      ) {
         return {
           fohBuffer: cachedMem.fohBuffer,
           cueBuffer: cachedMem.cueBuffer,
@@ -738,27 +771,81 @@ export default function MusicianPracticePlayer() {
       setPrepareStatusText('Decodificando en memoria volátil segura...');
       const ctx = ensureWebAudioGraph();
 
+      let rawFohBuffer: AudioBuffer;
+      let rawCueBuffer: AudioBuffer | null = null;
       let fohBuffer: AudioBuffer;
-      let cueBuffer: AudioBuffer | null = cachedMem?.songId === song.id ? cachedMem.cueBuffer : null;
+      let cueBuffer: AudioBuffer | null =
+        cachedMem?.songId === song.id && cachedMem?.arrSig === expectedArrSig
+          ? cachedMem.cueBuffer
+          : null;
 
       try {
-        if (cachedMem && cachedMem.songId === song.id && cachedMem.fohBuffer) {
-          fohBuffer = cachedMem.fohBuffer;
-        } else {
-          const fohCopy = fohPlainArr.slice(0);
+        const fohCopy = fohPlainArr.slice(0);
+        try {
+          rawFohBuffer = await ctx.decodeAudioData(fohCopy);
+        } finally {
+          wipeAudioArrayBufferInRam(fohCopy);
+        }
+
+        if (needCue && cuePlainArr) {
+          const cueCopy = cuePlainArr.slice(0);
           try {
-            fohBuffer = await ctx.decodeAudioData(fohCopy);
+            rawCueBuffer = await ctx.decodeAudioData(cueCopy).catch(() => null);
           } finally {
-            wipeAudioArrayBufferInRam(fohCopy);
+            wipeAudioArrayBufferInRam(cueCopy);
           }
         }
 
-        if (needCue && cuePlainArr && !cueBuffer) {
-          const cueCopy = cuePlainArr.slice(0);
-          try {
-            cueBuffer = await ctx.decodeAudioData(cueCopy).catch(() => null);
-          } finally {
-            wipeAudioArrayBufferInRam(cueCopy);
+        const pRoll = resolveEffectivePreRoll(song);
+        const lPre = resolveLyricsTimeMapping(song).lyricReferencePreRollSec;
+        const compiled = compileLiveArrangement(
+          song,
+          resolveSourceMusicDurationSec(song, rawFohBuffer.duration, pRoll),
+          lPre
+        );
+
+        if (compiled.isActive) {
+          fohBuffer = assembleArrangedAudioBuffer(ctx, rawFohBuffer, compiled, {
+            preRollSec: pRoll,
+          });
+          if (needCue) {
+            if (Number(song?.prompter_data?.bpm) > 0) {
+              try {
+                const cuesLoaded = await loadCueBuffersWithLocalBunker(ctx);
+                if (cuesLoaded.loadedNames.length > 0 || !rawCueBuffer) {
+                  const savedClick = song?.prompter_data?.mixConfig?.click;
+                  const savedCues = song?.prompter_data?.mixConfig?.cues;
+                  cueBuffer = await synthesizeLiveCueBuffer(
+                    ctx,
+                    compiled.projectedPrompterData,
+                    fohBuffer.duration,
+                    cuesLoaded.cueBuffers,
+                    cuesLoaded.cueOffsets,
+                    0.85,
+                    {
+                      exactPreRollSec: pRoll,
+                      clickVolume: typeof savedClick?.volume === 'number' ? savedClick.volume : 0.8,
+                      clickPan: typeof savedClick?.pan === 'number' ? savedClick.pan : 0,
+                      clickMuted: savedClick?.muted === true,
+                      cueVolume: typeof savedCues?.volume === 'number' ? savedCues.volume : 0.85,
+                      cuePan: typeof savedCues?.pan === 'number' ? savedCues.pan : 0,
+                      cueMuted: savedCues?.muted === true,
+                      outputChannels: 1,
+                    }
+                  );
+                }
+              } catch {}
+            }
+            if (!cueBuffer && rawCueBuffer) {
+              cueBuffer = assembleArrangedAudioBuffer(ctx, rawCueBuffer, compiled, {
+                preRollSec: pRoll,
+              });
+            }
+          }
+        } else {
+          fohBuffer = rawFohBuffer;
+          if (needCue && !cueBuffer) {
+            cueBuffer = rawCueBuffer;
           }
         }
       } finally {
@@ -769,6 +856,7 @@ export default function MusicianPracticePlayer() {
 
       decodedCacheRef.current = {
         songId: song.id,
+        arrSig: expectedArrSig,
         fohBuffer,
         cueBuffer,
       };

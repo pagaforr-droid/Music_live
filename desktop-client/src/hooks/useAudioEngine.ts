@@ -1119,6 +1119,9 @@ export const useAudioEngine = (initialStems: StemTrack[]) => {
       const mergedPrompterData = {
         ...latestRemote,
         ...(prompterData || {}),
+        ...(latestRemote.arrangement !== undefined || prompterData?.arrangement !== undefined
+          ? { arrangement: latestRemote.arrangement ?? prompterData?.arrangement }
+          : {}),
         lyrics: latestRemote.lyrics ?? prompterData?.lyrics ?? [],
         lyric_settings: latestRemote.lyric_settings ?? prompterData?.lyric_settings,
         ...(latestRemote.background !== undefined ? { background: latestRemote.background } : {}),

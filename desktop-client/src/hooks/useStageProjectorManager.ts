@@ -14,6 +14,10 @@ import {
   normalizeLyricsForVisualizer,
 } from '../components/LyricVisualizer';
 import { resolveLyricsTimeMapping } from '../utils/cueEngine';
+import {
+  compileLiveArrangement,
+  resolveSourceMusicDurationSec,
+} from '../utils/arrangementEngine';
 
 export const PROJECTOR_CHANNEL_NAME = 'tandu_stage_projector';
 export const PROJECTOR_TAURI_EVENT = 'tandu:projector-sync';
@@ -156,20 +160,27 @@ export function buildProjectorSongPayload(
   }
 
   const { lyricReferencePreRollSec } = resolveLyricsTimeMapping(song);
+  const compiled = compileLiveArrangement(
+    song,
+    resolveSourceMusicDurationSec(song),
+    lyricReferencePreRollSec
+  );
+  const effectivePd = compiled.isActive ? compiled.projectedPrompterData : song.prompter_data;
+
   const syncedLyricTime = (Number(state.currentTimeSec) || 0) + lyricReferencePreRollSec;
-  const rawBeatTimes = Array.isArray(song.prompter_data?.beatTimes)
-    ? song.prompter_data.beatTimes.map((t: number) => Number(t) + lyricReferencePreRollSec)
+  const rawBeatTimes = Array.isArray(effectivePd?.beatTimes)
+    ? effectivePd.beatTimes.map((t: number) => Number(t) + lyricReferencePreRollSec)
     : undefined;
 
   return {
     songId: song.id || null,
     title: song.title || 'TANDU STAGE',
-    lyrics: normalizeLyricsForVisualizer(song.prompter_data?.lyrics),
-    settings: song.prompter_data?.lyric_settings,
-    bpm: Number(song.prompter_data?.bpm) || 120,
-    firstBeatOffset: (Number(song.prompter_data?.firstBeatOffset) || 0) + lyricReferencePreRollSec,
+    lyrics: normalizeLyricsForVisualizer(effectivePd?.lyrics),
+    settings: effectivePd?.lyric_settings,
+    bpm: Number(effectivePd?.bpm) || 120,
+    firstBeatOffset: (Number(effectivePd?.firstBeatOffset) || 0) + lyricReferencePreRollSec,
     beatTimes: rawBeatTimes,
-    background: song.prompter_data?.background,
+    background: effectivePd?.background,
     mediaTimeSec: syncedLyricTime,
     isPlaying: Boolean(state.isPlaying),
     isBlackout: Boolean(state.isBlackout),
@@ -550,7 +561,7 @@ export function useStageProjectorManager(options: UseStageProjectorManagerOption
     };
   }, [enabled, detectDisplays, syncFullState]);
 
-  // Sincronizar automáticamente cuando cambia la canción, letras, background o blackout
+  // Sincronizar automáticamente cuando cambia la canción, letras, background, arreglo o blackout
   useEffect(() => {
     if (!enabled) return;
     syncFullState('PROJECTOR_LOAD_SONG');
@@ -564,6 +575,8 @@ export function useStageProjectorManager(options: UseStageProjectorManagerOption
     currentSong?.prompter_data?.bpm,
     currentSong?.prompter_data?.firstBeatOffset,
     currentSong?.prompter_data?.beatTimes,
+    currentSong?.prompter_data?.arrangement,
+    currentSong?.prompter_data?.sections,
     isBlackout,
     syncFullState,
   ]);

@@ -1,3 +1,9 @@
+import {
+  compileLiveArrangement,
+  computeArrangementSignature,
+  hasActiveLiveArrangement,
+} from './arrangementEngine';
+
 export type CueBuffersMap = Record<string, AudioBuffer>;
 export type CueOffsetsMap = Record<string, number>;
 export type PreRollBars = 0 | 1 | 2;
@@ -177,6 +183,30 @@ export const resolveEffectivePlaybackBounds = (
   const preRollSec = resolveEffectivePreRoll(pd);
   const safeDecoded = Number.isFinite(decodedBufferDuration) && decodedBufferDuration > 0 ? decodedBufferDuration : 0;
   const metaMusicDur = pd?.liveMixMeta?.musicDurationSec;
+
+  if (hasActiveLiveArrangement(pd)) {
+    const arrSrcDur = Number(pd?.arrangement?.sourceMusicDurationSec);
+    const srcDurHint =
+      typeof metaMusicDur === 'number' && Number.isFinite(metaMusicDur) && metaMusicDur > 0
+        ? metaMusicDur
+        : Number.isFinite(arrSrcDur) && arrSrcDur > 0
+        ? arrSrcDur
+        : safeDecoded > 0
+        ? Math.max(0, safeDecoded - preRollSec)
+        : undefined;
+    const compiled = compileLiveArrangement(pd, srcDurHint, 0);
+    if (compiled.isActive && compiled.virtualMusicDurationSec > 0) {
+      const autoAdvanceAtGlobalSec =
+        safeDecoded > 0
+          ? Math.min(safeDecoded, preRollSec + compiled.virtualMusicDurationSec + 0.35)
+          : preRollSec + compiled.virtualMusicDurationSec + 0.35;
+      return {
+        preRollSec,
+        musicDurationSec: compiled.virtualMusicDurationSec,
+        autoAdvanceAtGlobalSec,
+      };
+    }
+  }
 
   if (typeof metaMusicDur === 'number' && Number.isFinite(metaMusicDur) && metaMusicDur > 0) {
     const autoAdvanceAtGlobalSec = safeDecoded > 0
@@ -525,6 +555,8 @@ export const shouldSynthesizeLiveCueInRam = (song: any): boolean => {
   const cuesMuted = pd?.mixConfig?.cues?.muted === true;
   if (clickMuted && cuesMuted) return false;
 
+  if (hasActiveLiveArrangement(pd)) return true;
+
   const meta = pd?.liveMixMeta as LiveMixMeta | undefined;
   // 1. Mezclas previas a v3 (exportadas antes del fix de WAV PCM + phase-locked cue grid)
   if (!meta || (meta.version ?? 0) < 3) return true;
@@ -560,6 +592,8 @@ export const shouldSynthesizeCueInRehearsalMp3Mode = (
   const clickMuted = pd?.mixConfig?.click?.muted === true;
   const cuesMuted = pd?.mixConfig?.cues?.muted === true;
   if (clickMuted && cuesMuted) return false;
+
+  if (hasActiveLiveArrangement(pd)) return true;
 
   if (!hasDownloadedCueAudio) {
     return true;
@@ -600,12 +634,15 @@ export const computeSongCueSignature = (song: any): string => {
         .join('|')
     : '';
 
+  const arrSig = computeArrangementSignature(pd.arrangement, pd.sections);
+
   const raw = JSON.stringify({
     v: pd.liveMixMeta?.version ?? 0,
     exp: pd.liveMixMeta?.exportedAt ?? '',
     upd: pd.sectionsUpdatedAt ?? '',
     cnt: Array.isArray(pd.sections) ? pd.sections.length : 0,
     secHash,
+    arrSig,
     bpm: pd.bpm ?? 0,
     ts: pd.timeSignature ?? '4/4',
     firstBeat: pd.firstBeatOffset ?? 0,

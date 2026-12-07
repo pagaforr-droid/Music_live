@@ -44,6 +44,11 @@ import {
   resolveLyricsTimeMapping,
 } from '../utils/cueEngine';
 import {
+  assembleArrangedAudioBuffer,
+  compileLiveArrangement,
+  resolveSourceMusicDurationSec,
+} from '../utils/arrangementEngine';
+import {
   type LocalMp3TrackMeta,
   type PracticeCatalogSnapshot,
   type PracticeSetlistSummary,
@@ -1169,39 +1174,52 @@ export default function MobileInEar() {
             setLoadStatus('Decodificando MP3 en RAM (Cero Latencia)...');
           }
 
-          // Regla de Modo Ensayo MP3: priorizar siempre el `cue_mobile.mp3` descargado cuando existe
-          // y las secciones no se editaron después de exportar (evita síntesis pesada y garantiza 1:1 con PC)
-          const needsRamCue = shouldSynthesizeCueInRehearsalMp3Mode(
-            effectiveSong,
-            Boolean(cueBytes && cueBytes.byteLength > 0)
-          );
-
           let decodedFoh: AudioBuffer;
           let decodedCue: AudioBuffer | null = null;
+          let rawCueBuffer: AudioBuffer | null = null;
+
+          const preRollSec = resolveEffectivePreRoll(effectiveSong);
+          const lyricMap = resolveLyricsTimeMapping(effectiveSong);
+          const rawFoh = await ctx.decodeAudioData(fohBytes.slice(0));
+          const srcDur = resolveSourceMusicDurationSec(effectiveSong, rawFoh.duration, preRollSec);
+          const compiledArr = compileLiveArrangement(
+            effectiveSong,
+            srcDur,
+            lyricMap.lyricReferencePreRollSec
+          );
+          const cueTargetSong = compiledArr.isActive
+            ? { ...effectiveSong, prompter_data: compiledArr.projectedPrompterData }
+            : effectiveSong;
+
+          const needsRamCue =
+            compiledArr.isActive ||
+            shouldSynthesizeCueInRehearsalMp3Mode(
+              effectiveSong,
+              Boolean(cueBytes && cueBytes.byteLength > 0)
+            );
 
           if (!needsRamCue && cueBytes) {
-            const [fBuf, cBuf] = await Promise.all([
-              ctx.decodeAudioData(fohBytes.slice(0)),
-              ctx.decodeAudioData(cueBytes.slice(0)),
-            ]);
-            decodedFoh = fBuf;
-            decodedCue = cBuf;
+            decodedFoh = rawFoh;
+            decodedCue = await ctx.decodeAudioData(cueBytes.slice(0));
           } else {
-            decodedFoh = await ctx.decodeAudioData(fohBytes.slice(0));
-            if (needsRamCue && Number(effectiveSong?.prompter_data?.bpm) > 0) {
+            decodedFoh = compiledArr.isActive
+              ? assembleArrangedAudioBuffer(ctx, rawFoh, compiledArr, { preRollSec })
+              : rawFoh;
+
+            if (needsRamCue && Number(cueTargetSong?.prompter_data?.bpm) > 0) {
               const loadedVoices = await ensureVoiceCueWavsLoaded(ctx);
               if (loadedVoices > 0 || !cueBytes) {
-                const savedClick = effectiveSong?.prompter_data?.mixConfig?.click;
-                const savedCues = effectiveSong?.prompter_data?.mixConfig?.cues;
+                const savedClick = cueTargetSong?.prompter_data?.mixConfig?.click;
+                const savedCues = cueTargetSong?.prompter_data?.mixConfig?.cues;
                 decodedCue = await synthesizeLiveCueBuffer(
                   ctx,
-                  effectiveSong.prompter_data,
+                  cueTargetSong.prompter_data,
                   decodedFoh.duration,
                   voiceCueBuffersRef.current,
                   voiceCueOffsetsRef.current,
                   0.85,
                   {
-                    exactPreRollSec: resolveEffectivePreRoll(effectiveSong),
+                    exactPreRollSec: preRollSec,
                     clickVolume:
                       typeof savedClick?.volume === 'number'
                         ? savedClick.volume
@@ -1222,7 +1240,11 @@ export default function MobileInEar() {
               }
             }
             if (!decodedCue && cueBytes) {
-              decodedCue = await ctx.decodeAudioData(cueBytes.slice(0));
+              rawCueBuffer = await ctx.decodeAudioData(cueBytes.slice(0)).catch(() => null);
+              decodedCue =
+                rawCueBuffer && compiledArr.isActive
+                  ? assembleArrangedAudioBuffer(ctx, rawCueBuffer, compiledArr, { preRollSec })
+                  : rawCueBuffer;
             }
           }
 
@@ -1640,6 +1662,17 @@ export default function MobileInEar() {
         : 0,
     [songData]
   );
+
+  const effectiveInEarPrompterData = useMemo(() => {
+    if (!songData) return null;
+    const lyricPre = resolveLyricsTimeMapping(songData).lyricReferencePreRollSec;
+    const compiled = compileLiveArrangement(
+      songData,
+      resolveSourceMusicDurationSec(songData),
+      lyricPre
+    );
+    return compiled.isActive ? compiled.projectedPrompterData : songData.prompter_data;
+  }, [songData]);
 
   // ============================================================================
   // PANTALLA PREVIA A CONECTARSE: PASO 1 (DESCARGAR PLAYLIST MP3) -> PASO 2 (CONECTAR)
@@ -2139,13 +2172,13 @@ export default function MobileInEar() {
             preRollDuration={activePreRollSec}
             preRollBars={activePreRollBars}
             lyricsTimeOffset={prompterLyricsOffsetSec}
-            bpm={songData.prompter_data?.bpm || 0}
-            timeSignature={songData.prompter_data?.timeSignature}
-            baseOffset={songData.prompter_data?.firstBeatOffset}
-            beatTimes={songData.prompter_data?.beatTimes}
-            chords={songData.prompter_data?.chords || []}
-            sections={songData.prompter_data?.sections || []}
-            lyrics={songData.prompter_data?.lyrics || []}
+            bpm={effectiveInEarPrompterData?.bpm || 0}
+            timeSignature={effectiveInEarPrompterData?.timeSignature}
+            baseOffset={effectiveInEarPrompterData?.firstBeatOffset}
+            beatTimes={effectiveInEarPrompterData?.beatTimes}
+            chords={effectiveInEarPrompterData?.chords || []}
+            sections={effectiveInEarPrompterData?.sections || []}
+            lyrics={effectiveInEarPrompterData?.lyrics || []}
             isVamping={false}
             isEditing={false}
           />

@@ -15,6 +15,7 @@ import {
 import { decodeAudioUrlToBuffer } from '../utils/beatGridDSP';
 import { detectChordsAndBeatsLocalDSP, transposeChordSymbol } from '../utils/chordDetectorDSP';
 import { PreRollBars, resolveLyricsTimeMapping } from '../utils/cueEngine';
+import { ensureSectionsHaveStableIds } from '../utils/arrangementEngine';
 import '../App.css';
 
 const FAKE_BAND_ID = "00000000-0000-0000-0000-000000000000";
@@ -210,7 +211,11 @@ export default function LivePrompter() {
     const merged = {
       ...latestRemote,
       ...dataToPersist,
-      // Preservar siempre las letras de Lyric Studio si existen en remoto
+      sections: ensureSectionsHaveStableIds(dataToPersist.sections ?? latestRemote.sections ?? []),
+      // Preservar arreglo en vivo y letras creadas en LiveConcert / Lyric Studio
+      ...(latestRemote.arrangement !== undefined || dataToPersist.arrangement !== undefined
+        ? { arrangement: latestRemote.arrangement ?? dataToPersist.arrangement }
+        : {}),
       lyrics: latestRemote.lyrics ?? dataToPersist.lyrics ?? [],
       lyric_settings: latestRemote.lyric_settings ?? dataToPersist.lyric_settings,
       sectionsUpdatedAt: new Date().toISOString(),
