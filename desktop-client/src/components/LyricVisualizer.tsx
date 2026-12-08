@@ -31,6 +31,7 @@ interface LyricVisualizerProps {
   currentTime: number; // In seconds (from LiveConcert audio engine)
   lyrics: LyricLine[];
   isPlaying: boolean;
+  songTitle?: string;
   settings?: any;
   bpm?: number;
   firstBeatOffset?: number;
@@ -123,6 +124,12 @@ export interface RenderLyricFrameOptions {
   background?: LyricBackgroundConfig;
   backgroundImageElement?: HTMLImageElement | null;
   songTitle?: string;
+  fontScale?: number;
+  verticalOffset?: number;
+  overscanMarginPct?: number;
+  showIntroCountdown?: boolean;
+  showStandbyTitle?: boolean;
+  lowerThirdMode?: boolean;
   onUpdateBoundingBox?: (
     lineId: string,
     box: { x: number; y: number; width: number; height: number }
@@ -956,8 +963,25 @@ export function renderLyricCanvasFrame(
     beatTimes,
     waveformPeaks,
     totalDurationMs = 180000,
+    fontScale = 1,
+    verticalOffset = 0,
+    overscanMarginPct = 0,
+    showIntroCountdown = true,
+    showStandbyTitle = false,
+    lowerThirdMode = false,
     onUpdateBoundingBox,
   } = options;
+
+  const clampedFontScale = Math.max(0.5, Math.min(1.8, Number.isFinite(fontScale) ? fontScale : 1));
+  const clampedVerticalOffset = Math.max(
+    -0.35,
+    Math.min(0.35, Number.isFinite(verticalOffset) ? verticalOffset : 0)
+  );
+  const clampedOverscanPct = Math.max(
+    0,
+    Math.min(15, Number.isFinite(overscanMarginPct) ? overscanMarginPct : 0)
+  );
+  const overscanScale = Math.max(0.7, 1 - (clampedOverscanPct * 2) / 100);
 
   const bgConfig = options.background || { type: 'obsidian-red', pulseWithBpm: true };
   const bgType = bgConfig.type || 'obsidian-red';
@@ -1393,9 +1417,33 @@ export function renderLyricCanvasFrame(
 
   // 3. Render Placed Active Lyric Lines
   const candidates = normalizeLyricsForVisualizer(lyrics);
-  const placedLyrics = candidates.some((l) => l.placed !== false)
+  const hasExplicitlyPlaced = candidates.some((l) => l.placed !== false);
+  const hasDistinctUnplacedTimestamps = !hasExplicitlyPlaced && candidates.some((l) => l.startMs > 500);
+  const placedLyrics = hasExplicitlyPlaced
     ? candidates.filter((l) => l.placed !== false)
-    : candidates;
+    : hasDistinctUnplacedTimestamps
+      ? candidates
+      : [];
+
+  if (lowerThirdMode) {
+    const hasActiveInLowerThird = placedLyrics.some(
+      (line) => timeMs >= line.startMs && timeMs <= line.startMs + line.durationMs
+    );
+    if (hasActiveInLowerThird) {
+      const stripCenterY =
+        canvasH * 0.5 + (Math.max(0.7, Math.min(0.92, 0.84 + clampedVerticalOffset)) - 0.5) * canvasH * overscanScale;
+      const stripH = 220 * overscanScale;
+      const stripGrad = ctx.createLinearGradient(0, stripCenterY - stripH * 0.65, 0, stripCenterY + stripH * 0.65);
+      stripGrad.addColorStop(0, 'rgba(6, 8, 12, 0)');
+      stripGrad.addColorStop(0.22, 'rgba(6, 8, 12, 0.82)');
+      stripGrad.addColorStop(0.85, 'rgba(6, 8, 12, 0.88)');
+      stripGrad.addColorStop(1, 'rgba(6, 8, 12, 0)');
+      ctx.save();
+      ctx.fillStyle = stripGrad;
+      ctx.fillRect(0, stripCenterY - stripH * 0.65, canvasW, stripH * 1.3);
+      ctx.restore();
+    }
+  }
 
   let activeLineCount = 0;
 
@@ -1407,15 +1455,25 @@ export function renderLyricCanvasFrame(
     const progress = Math.max(0, Math.min(1, elapsedMs / Math.max(100, line.durationMs)));
 
     const preset = getFontPreset(line.fontFamily);
-    const baseFontSize = line.fontSize || 108;
+    const modeFontFactor = lowerThirdMode ? 0.72 : 1;
+    const baseFontSize = Math.max(
+      24,
+      Math.round((line.fontSize || 108) * clampedFontScale * overscanScale * modeFontFactor)
+    );
     const fontString = buildFontString(line.fontFamily, baseFontSize);
 
     // If using 'album-card-stage' and line is centered (0.5), offset to the right third (0.66) so it clears the left album card
     const rawNormX = line.positionX !== undefined ? line.positionX : 0.5;
     const effNormX =
-      bgType === 'album-card-stage' && Math.abs(rawNormX - 0.5) < 0.03 ? 0.66 : rawNormX;
-    const posX = effNormX * canvasW;
-    const posY = (line.positionY !== undefined ? line.positionY : 0.5) * canvasH;
+      bgType === 'album-card-stage' && Math.abs(rawNormX - 0.5) < 0.03 && !lowerThirdMode
+        ? 0.66
+        : rawNormX;
+    const rawNormY = line.positionY !== undefined ? line.positionY : 0.5;
+    const effNormY = lowerThirdMode
+      ? Math.max(0.7, Math.min(0.92, 0.84 + clampedVerticalOffset))
+      : Math.max(0.1, Math.min(0.92, rawNormY + clampedVerticalOffset));
+    const posX = canvasW * 0.5 + (effNormX - 0.5) * canvasW * overscanScale;
+    const posY = canvasH * 0.5 + (effNormY - 0.5) * canvasH * overscanScale;
 
     const primaryColor = line.primaryColor || (bgType === 'vintage-paper-ink' ? '#141414' : '#ffffff');
     const accentColor = line.accentColor || '#ef4444';
@@ -3012,76 +3070,117 @@ export function renderLyricCanvasFrame(
     }
   }
 
-  // 6. Stage Intro & Interlude HUD Cue (Rhythmic entrance cue when no lyrics are currently singing)
-  if (activeLineCount === 0 && placedLyrics.length > 0) {
-    const upcoming = placedLyrics
-      .filter((l) => l.startMs > timeMs)
-      .sort((a, b) => a.startMs - b.startMs)[0];
+  // 6. Stage Intro, Interlude HUD Cue & Standby Song Title Card
+  if (activeLineCount === 0 && !lowerThirdMode) {
+    const upcoming =
+      placedLyrics.length > 0
+        ? placedLyrics.filter((l) => l.startMs > timeMs).sort((a, b) => a.startMs - b.startMs)[0]
+        : undefined;
+    const msUntil = upcoming ? upcoming.startMs - timeMs : Infinity;
+    const firstLineStart =
+      placedLyrics.length > 0
+        ? placedLyrics.reduce((min, l) => Math.min(min, l.startMs), Infinity)
+        : Infinity;
 
-    if (upcoming) {
-      const msUntil = upcoming.startMs - timeMs;
-      if (msUntil <= 25000 && msUntil > 0) {
-        const firstLineStart = placedLyrics.reduce((min, l) => Math.min(min, l.startMs), Infinity);
-        const isIntro = timeMs < firstLineStart;
-        const secondsUntil = (msUntil / 1000).toFixed(1);
-        const pulse = Math.sin(rhythm.beatPhase * Math.PI);
+    if (showIntroCountdown && upcoming && msUntil <= 25000 && msUntil > 0) {
+      const isIntro = timeMs < firstLineStart;
+      const secondsUntil = (msUntil / 1000).toFixed(1);
+      const pulse = Math.sin(rhythm.beatPhase * Math.PI);
 
-        ctx.save();
-        const pillW = 640;
-        const pillH = 136;
-        const pillX = (canvasW - pillW) / 2;
-        const pillY = canvasH * 0.74;
+      ctx.save();
+      ctx.translate(canvasW / 2, canvasH / 2);
+      ctx.scale(overscanScale, overscanScale);
+      ctx.translate(-canvasW / 2, -canvasH / 2);
 
-        ctx.fillStyle = 'rgba(8, 10, 14, 0.78)';
-        ctx.strokeStyle = `rgba(225, 29, 72, ${0.4 + pulse * 0.4})`;
-        ctx.lineWidth = 2.5;
+      const pillW = 640;
+      const pillH = 136;
+      const pillX = (canvasW - pillW) / 2;
+      const pillY = canvasH * 0.74;
+
+      ctx.fillStyle = 'rgba(8, 10, 14, 0.78)';
+      ctx.strokeStyle = `rgba(225, 29, 72, ${0.4 + pulse * 0.4})`;
+      ctx.lineWidth = 2.5;
+
+      ctx.beginPath();
+      const r = 24;
+      ctx.moveTo(pillX + r, pillY);
+      ctx.lineTo(pillX + pillW - r, pillY);
+      ctx.quadraticCurveTo(pillX + pillW, pillY, pillX + pillW, pillY + r);
+      ctx.lineTo(pillX + pillW, pillY + pillH - r);
+      ctx.quadraticCurveTo(pillX + pillW, pillY + pillH, pillX + pillW - r, pillY + pillH);
+      ctx.lineTo(pillX + r, pillY + pillH);
+      ctx.quadraticCurveTo(pillX, pillY + pillH, pillX, pillY + pillH - r);
+      ctx.lineTo(pillX, pillY + r);
+      ctx.quadraticCurveTo(pillX, pillY, pillX + r, pillY);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = 'bold 22px system-ui, -apple-system, sans-serif';
+      ctx.fillStyle = '#ef4444';
+      const tagText = isIntro ? 'INTRO MUSICAL' : 'INTERLUDIO';
+      ctx.fillText(`${tagText}  ·  ENTRA EN ${secondsUntil}s`, canvasW / 2, pillY + 36);
+
+      ctx.font = '600 30px system-ui, -apple-system, sans-serif';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+      const previewRaw = upcoming.text.trim();
+      const previewText = previewRaw.length > 38 ? previewRaw.substring(0, 36) + '...' : previewRaw;
+      ctx.fillText(`"${previewText}"`, canvasW / 2, pillY + 78);
+
+      const dotCount = 4;
+      const dotSpacing = 24;
+      const startDotX = canvasW / 2 - ((dotCount - 1) * dotSpacing) / 2;
+      const activeDotIdx = rhythm.beatInBar - 1;
+
+      for (let d = 0; d < dotCount; d++) {
+        const dotX = startDotX + d * dotSpacing;
+        const dotY = pillY + 112;
+        const isDotActive = d === activeDotIdx;
 
         ctx.beginPath();
-        const r = 24;
-        ctx.moveTo(pillX + r, pillY);
-        ctx.lineTo(pillX + pillW - r, pillY);
-        ctx.quadraticCurveTo(pillX + pillW, pillY, pillX + pillW, pillY + r);
-        ctx.lineTo(pillX + pillW, pillY + pillH - r);
-        ctx.quadraticCurveTo(pillX + pillW, pillY + pillH, pillX + pillW - r, pillY + pillH);
-        ctx.lineTo(pillX + r, pillY + pillH);
-        ctx.quadraticCurveTo(pillX, pillY + pillH, pillX, pillY + pillH - r);
-        ctx.lineTo(pillX, pillY + r);
-        ctx.quadraticCurveTo(pillX, pillY, pillX + r, pillY);
-        ctx.closePath();
+        ctx.arc(dotX, dotY, isDotActive ? 5 : 3, 0, Math.PI * 2);
+        ctx.fillStyle = isDotActive ? '#ef4444' : 'rgba(255, 255, 255, 0.28)';
         ctx.fill();
-        ctx.stroke();
-
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.font = 'bold 22px system-ui, -apple-system, sans-serif';
-        ctx.fillStyle = '#ef4444';
-        const tagText = isIntro ? 'INTRO MUSICAL' : 'INTERLUDIO';
-        ctx.fillText(`${tagText}  ·  ENTRA EN ${secondsUntil}s`, canvasW / 2, pillY + 36);
-
-        ctx.font = '600 30px system-ui, -apple-system, sans-serif';
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
-        const previewRaw = upcoming.text.trim();
-        const previewText = previewRaw.length > 38 ? previewRaw.substring(0, 36) + '...' : previewRaw;
-        ctx.fillText(`"${previewText}"`, canvasW / 2, pillY + 78);
-
-        const dotCount = 4;
-        const dotSpacing = 24;
-        const startDotX = canvasW / 2 - ((dotCount - 1) * dotSpacing) / 2;
-        const activeDotIdx = rhythm.beatInBar - 1;
-
-        for (let d = 0; d < dotCount; d++) {
-          const dotX = startDotX + d * dotSpacing;
-          const dotY = pillY + 112;
-          const isDotActive = d === activeDotIdx;
-
-          ctx.beginPath();
-          ctx.arc(dotX, dotY, isDotActive ? 5 : 3, 0, Math.PI * 2);
-          ctx.fillStyle = isDotActive ? '#ef4444' : 'rgba(255, 255, 255, 0.28)';
-          ctx.fill();
-        }
-
-        ctx.restore();
       }
+
+      ctx.restore();
+    } else if (
+      showStandbyTitle &&
+      bgType !== 'transparent' &&
+      (placedLyrics.length === 0 || timeMs < Math.max(0, firstLineStart - 800) || !upcoming)
+    ) {
+      const standbyLabel = (options.songTitle || 'TANDU STAGE').trim();
+      ctx.save();
+      ctx.translate(canvasW / 2, canvasH / 2);
+      ctx.scale(overscanScale, overscanScale);
+      ctx.translate(-canvasW / 2, -canvasH / 2);
+
+      const centerX = canvasW / 2;
+      const centerY = canvasH / 2 + clampedVerticalOffset * canvasH * 0.4;
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = '700 18px system-ui, -apple-system, sans-serif';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
+      ctx.fillText('EN ESCENARIO', centerX, centerY - 56);
+
+      const titleFontSize = Math.round(58 * Math.max(0.8, Math.min(1.25, clampedFontScale)));
+      ctx.font = `800 ${titleFontSize}px "Montserrat", system-ui, -apple-system, sans-serif`;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
+      const cleanTitle =
+        standbyLabel.length > 42 ? standbyLabel.substring(0, 39) + '...' : standbyLabel;
+      ctx.fillText(cleanTitle, centerX, centerY);
+
+      const lineGrad = ctx.createLinearGradient(centerX - 140, 0, centerX + 140, 0);
+      lineGrad.addColorStop(0, 'rgba(225, 29, 72, 0)');
+      lineGrad.addColorStop(0.5, 'rgba(225, 29, 72, 0.85)');
+      lineGrad.addColorStop(1, 'rgba(225, 29, 72, 0)');
+      ctx.fillStyle = lineGrad;
+      ctx.fillRect(centerX - 140, centerY + 46, 280, 3);
+
+      ctx.restore();
     }
   }
 }
@@ -3090,6 +3189,8 @@ export const LyricVisualizer: React.FC<LyricVisualizerProps> = ({
   currentTime,
   lyrics,
   isPlaying,
+  songTitle,
+  settings,
   bpm,
   firstBeatOffset,
   beatTimes,
@@ -3166,6 +3267,13 @@ export const LyricVisualizer: React.FC<LyricVisualizerProps> = ({
         totalDurationMs,
         background,
         backgroundImageElement: bgImageRef.current,
+        songTitle,
+        fontScale: settings?.fontScale,
+        verticalOffset: settings?.verticalOffset,
+        overscanMarginPct: settings?.overscanMarginPct,
+        showIntroCountdown: settings?.showIntroCountdown,
+        showStandbyTitle: settings?.showStandbyTitle,
+        lowerThirdMode: settings?.lowerThirdMode,
       });
 
       if (effectiveIsPlaying) {
@@ -3191,6 +3299,13 @@ export const LyricVisualizer: React.FC<LyricVisualizerProps> = ({
     background,
     waveformPeaks,
     totalDurationMs,
+    songTitle,
+    settings?.fontScale,
+    settings?.verticalOffset,
+    settings?.overscanMarginPct,
+    settings?.showIntroCountdown,
+    settings?.showStandbyTitle,
+    settings?.lowerThirdMode,
     fontsTick,
   ]);
 

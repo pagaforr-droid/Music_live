@@ -5,6 +5,7 @@ import { Prompter, getSectionSolidStyle } from '../components/Prompter';
 import { LyricVisualizer } from '../components/LyricVisualizer';
 import { LiveArrangementPanel } from '../components/LiveArrangementPanel';
 import StageProjectorView from './StageProjectorView';
+import { StageProjectorAssistantModal } from '../components/StageProjectorAssistantModal';
 import { useStageProjectorManager } from '../hooks/useStageProjectorManager';
 import {
   Play,
@@ -18,7 +19,6 @@ import {
   WifiOff,
   Type,
   Columns,
-  ExternalLink,
   Repeat,
   Volume2,
   Headphones,
@@ -36,8 +36,6 @@ import {
   Smartphone,
   Monitor,
   EyeOff,
-  Power,
-  ChevronDown,
   ShieldCheck,
   Layers,
 } from 'lucide-react';
@@ -243,8 +241,7 @@ function LiveConcertConsole() {
   const [activeAudioTier, setActiveAudioTier] = useState<
     'wav_master' | 'mp3_failover' | 'mp3_rehearsal' | null
   >(null);
-  const [isProjectorPopoverOpen, setIsProjectorPopoverOpen] = useState(false);
-  const projectorPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [isProjectorModalOpen, setIsProjectorModalOpen] = useState(false);
   const [isArrangementPanelOpen, setIsArrangementPanelOpen] = useState(false);
   const [isSavingArrangement, setIsSavingArrangement] = useState(false);
   const [rawSourceMusicDurBySongId, setRawSourceMusicDurBySongId] = useState<Record<string, number>>({});
@@ -263,20 +260,6 @@ function LiveConcertConsole() {
       window.removeEventListener('offline', handleOffline);
     };
   }, []);
-
-  useEffect(() => {
-    if (!isProjectorPopoverOpen) return;
-    const onOutsideClick = (ev: MouseEvent) => {
-      if (
-        projectorPopoverRef.current &&
-        !projectorPopoverRef.current.contains(ev.target as Node)
-      ) {
-        setIsProjectorPopoverOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', onOutsideClick);
-    return () => document.removeEventListener('mousedown', onOutsideClick);
-  }, [isProjectorPopoverOpen]);
 
   const [setlists, setSetlists] = useState<any[]>(() => moduleLiveConcertSnapshot.setlists);
   const [selectedSetlistId, setSelectedSetlistId] = useState<string | null>(() => {
@@ -304,7 +287,6 @@ function LiveConcertConsole() {
       : 0;
   });
   const currentSong = songs[currentSongIndex] || null;
-  const currentHasLyrics = Boolean(currentSong?.prompter_data?.lyrics && currentSong.prompter_data.lyrics.length > 0);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -2561,6 +2543,7 @@ function LiveConcertConsole() {
     setCurrentTime(initVisual);
     setAudioTime(initGlobal);
     pauseTimeRef.current = initGlobal;
+    projectorSyncClockRef.current?.(initVisual);
     activeStemsRef.current = [];
     setLoadedStemsSummary([]);
     setActiveAudioTier(null);
@@ -3526,6 +3509,8 @@ function LiveConcertConsole() {
     enabled: !isProjectorWindow,
   });
   projectorSyncClockRef.current = projectorManager.syncClockNow;
+  const hasSyncedLyricsForDisplay = projectorManager.lyricsReadiness.syncedLines > 0;
+  const hasUnplacedLyricsOnly = projectorManager.lyricsReadiness.status === 'unplaced_only';
 
   const nextSong = () => {
     if (currentSongIndex < songs.length - 1) {
@@ -5077,19 +5062,15 @@ function LiveConcertConsole() {
                 </button>
               </div>
 
-              {/* Smart HDMI Projector Control + Popover de Detección Multi-Pantalla */}
-              <div ref={projectorPopoverRef} className="relative flex items-center">
+              {/* Asistente Guiado HDMI & Control de Escenario */}
+              <div className="relative flex items-center gap-1">
                 <button
                   type="button"
                   onClick={() => {
                     (document.activeElement as HTMLElement)?.blur();
-                    if (!projectorManager.isProjectorConnected) {
-                      void projectorManager.launchOrInjectProjector();
-                    } else {
-                      setIsProjectorPopoverOpen((v) => !v);
-                    }
+                    setIsProjectorModalOpen(true);
                   }}
-                  className={`px-3.5 py-1.5 rounded-l-full text-[11px] font-semibold uppercase tracking-wide flex items-center gap-1.5 transition-all cursor-pointer border ${
+                  className={`px-3.5 py-1.5 rounded-full text-[11px] font-semibold uppercase tracking-wide flex items-center gap-1.5 transition-all cursor-pointer border ${
                     projectorManager.isProjectorConnected
                       ? projectorManager.isBlackout
                         ? 'bg-amber-500 text-slate-950 border-amber-600 font-extrabold shadow-xs'
@@ -5099,9 +5080,9 @@ function LiveConcertConsole() {
                   title={
                     projectorManager.isProjectorConnected
                       ? projectorManager.isBlackout
-                        ? 'Proyector HDMI en BLACKOUT (pantalla negra). Clic para opciones.'
-                        : `Proyectando letras en vivo (${projectorManager.projectorResolution || 'HDMI'})`
-                      : 'Inyectar proyección de letras en pantalla HDMI externa'
+                        ? 'HDMI en Blackout. Haz clic para abrir el Asistente y Cabina HDMI.'
+                        : `HDMI en Vivo (${projectorManager.projectorResolution || 'Conectado'}). Clic para calibrar o cambiar modo.`
+                      : 'Abrir Asistente Paso a Paso para conectar y proyectar en pantalla HDMI'
                   }
                 >
                   <Monitor
@@ -5116,150 +5097,31 @@ function LiveConcertConsole() {
                         ? 'HDMI: BLACKOUT'
                         : 'HDMI EN VIVO'
                       : projectorManager.hasExternalDisplay
-                      ? 'Proyectar HDMI'
-                      : 'Proyector HDMI'}
+                        ? 'Proyectar HDMI · Listo'
+                        : 'Proyector HDMI'}
                   </span>
+                  {projectorManager.lyricsReadiness.status === 'unplaced_only' && (
+                    <span
+                      className="w-2 h-2 rounded-full bg-amber-400"
+                      title="Tema con letras en Bandeja: usa el Disparador Manual dentro del Asistente"
+                    />
+                  )}
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    (document.activeElement as HTMLElement)?.blur();
-                    void projectorManager.detectDisplays(true);
-                    setIsProjectorPopoverOpen((v) => !v);
-                  }}
-                  className={`px-2 py-1.5 rounded-r-full border-y border-r transition-all cursor-pointer flex items-center justify-center ${
-                    projectorManager.isProjectorConnected
-                      ? projectorManager.isBlackout
-                        ? 'bg-amber-500 text-slate-950 border-amber-600 hover:bg-amber-400'
-                        : 'bg-emerald-600 text-white border-emerald-700 hover:bg-emerald-700'
-                      : 'apple-glass-card text-zinc-700 hover:text-black border-zinc-300'
-                  }`}
-                  title="Detectar pantallas HDMI / Configurar proyección"
-                >
-                  <ChevronDown size={13} />
-                </button>
-
-                {isProjectorPopoverOpen && (
-                  <div className="absolute right-0 top-full mt-2 w-84 max-w-[calc(100vw-2rem)] bg-white border border-[#B9D0EE] rounded-2xl shadow-2xl p-3.5 z-50 text-zinc-900 space-y-3">
-                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-zinc-200">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <Monitor size={14} className="text-[#e11d48] shrink-0" />
-                          <span className="text-[11px] font-extrabold uppercase tracking-wider text-zinc-900">
-                            Proyector HDMI / LED
-                          </span>
-                        </div>
-                        <p className="text-[10px] font-semibold mt-0.5 text-zinc-500 flex items-center gap-1.5">
-                          <span
-                            className={`w-2 h-2 rounded-full ${
-                              projectorManager.isProjectorConnected
-                                ? 'bg-emerald-500 animate-pulse'
-                                : projectorManager.hasExternalDisplay
-                                ? 'bg-sky-500'
-                                : 'bg-zinc-400'
-                            }`}
-                          />
-                          <span>
-                            {projectorManager.isProjectorConnected
-                              ? `Conectado ${
-                                  projectorManager.projectorResolution
-                                    ? `(${projectorManager.projectorResolution})`
-                                    : ''
-                                }`
-                              : projectorManager.hasExternalDisplay
-                              ? 'Pantalla externa HDMI detectada'
-                              : 'Sin pantalla HDMI externa detectada'}
-                          </span>
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void projectorManager.detectDisplays(true)}
-                        className="px-2.5 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-800 border border-zinc-200 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer shrink-0"
-                        title="Escanear monitores y salidas HDMI conectadas"
-                      >
-                        <RefreshCw size={11} />
-                        <span>Detectar</span>
-                      </button>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 block">
-                        Pantalla / Aparato Destino
-                      </label>
-                      <select
-                        value={projectorManager.selectedDisplayId}
-                        onChange={(e) => projectorManager.setSelectedDisplayId(e.target.value)}
-                        className="w-full px-2.5 py-1.5 rounded-xl bg-zinc-50 border border-zinc-200 text-xs font-semibold text-zinc-900 outline-none focus:border-[#e11d48]"
-                      >
-                        {projectorManager.displays.map((d) => (
-                          <option key={d.id} value={d.id}>
-                            {d.isExternal ? '📺 [HDMI] ' : '💻 [Local] '}
-                            {d.label} ({d.width}×{d.height})
-                          </option>
-                        ))}
-                      </select>
-                      {projectorManager.windowMgmtPermission === 'prompt' &&
-                        projectorManager.isExtendedHint && (
-                          <p className="text-[10px] text-sky-700 bg-sky-50 border border-sky-200 rounded-lg px-2 py-1">
-                            Se detectó escritorio extendido. Pulsa <strong>Detectar</strong> para elegir directamente el monitor HDMI.
-                          </p>
-                        )}
-                      {projectorManager.projectorError && (
-                        <p className="text-[10px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1">
-                          {projectorManager.projectorError}
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="grid grid-cols-1 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void projectorManager.launchOrInjectProjector();
-                          setIsProjectorPopoverOpen(false);
-                        }}
-                        className="w-full py-2 px-3 rounded-xl bg-[#e11d48] hover:bg-[#be123c] text-white text-[11px] font-extrabold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-xs cursor-pointer transition-all"
-                      >
-                        <ExternalLink size={13} />
-                        <span>
-                          {projectorManager.isProjectorConnected
-                            ? 'Re-inyectar en Pantalla HDMI'
-                            : 'Inyectar Letras en Pantalla HDMI'}
-                        </span>
-                      </button>
-
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => projectorManager.toggleBlackout()}
-                          className={`py-1.5 px-2.5 rounded-xl text-[10px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 border cursor-pointer transition-all ${
-                            projectorManager.isBlackout
-                              ? 'bg-amber-500 text-slate-950 border-amber-600'
-                              : 'bg-zinc-100 hover:bg-zinc-200 text-zinc-800 border-zinc-200'
-                          }`}
-                          title="Poner la proyección HDMI en negro puro entre canciones"
-                        >
-                          <EyeOff size={12} />
-                          <span>{projectorManager.isBlackout ? 'Quitar Negro' : 'Blackout'}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          disabled={!projectorManager.isProjectorConnected}
-                          onClick={() => {
-                            void projectorManager.closeProjector();
-                            setIsProjectorPopoverOpen(false);
-                          }}
-                          className="py-1.5 px-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 transition-all"
-                        >
-                          <Power size={12} />
-                          <span>Cerrar HDMI</span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
+                {projectorManager.isProjectorConnected && (
+                  <button
+                    type="button"
+                    onClick={() => projectorManager.toggleBlackout()}
+                    className={`px-2.5 py-1.5 rounded-full text-[10.5px] font-extrabold uppercase tracking-wide flex items-center gap-1 border cursor-pointer transition-all ${
+                      projectorManager.isBlackout
+                        ? 'bg-amber-500 text-slate-950 border-amber-600'
+                        : 'bg-zinc-900 hover:bg-black text-white border-zinc-900'
+                    }`}
+                    title="Blackout rápido: apaga o enciende la pantalla HDMI al instante"
+                  >
+                    <EyeOff size={12} />
+                    <span>{projectorManager.isBlackout ? 'On' : 'Blackout'}</span>
+                  </button>
                 )}
               </div>
 
@@ -5339,13 +5201,17 @@ function LiveConcertConsole() {
                     />
                   </div>
                   {/* Mitad Inferior: Proyección de Letras o Aviso Elegante sin Letras */}
-                  {currentHasLyrics ? (
+                  {hasSyncedLyricsForDisplay ? (
                     <div className="flex-1 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-black relative">
                       <LyricVisualizer
                         currentTime={syncedLyricTime}
                         lyrics={effectivePrompterData?.lyrics || []}
                         isPlaying={isPlaying}
-                        settings={effectivePrompterData?.lyric_settings}
+                        songTitle={currentSong?.title}
+                        settings={{
+                          ...(effectivePrompterData?.lyric_settings || {}),
+                          showStandbyTitle: true,
+                        }}
                         bpm={effectivePrompterData?.bpm || 120}
                         firstBeatOffset={syncedLyricFirstBeatOffset}
                         beatTimes={syncedLyricBeatTimes}
@@ -5358,12 +5224,26 @@ function LiveConcertConsole() {
                         <Type size={26} className="text-zinc-600" />
                       </div>
                       <h3 className="text-sm font-bold text-zinc-900 uppercase tracking-widest">
-                        Canción sin letras sincronizadas
+                        {hasUnplacedLyricsOnly
+                          ? 'Letras guardadas en Bandeja (Modo Manual disponible)'
+                          : 'Canción sin letras sincronizadas'}
                       </h3>
                       <p className="text-xs text-zinc-500 max-w-md mt-1.5 leading-relaxed font-normal">
-                        Esta pista aún no tiene lírica cargada o acaba de ser configurada en Lyric Studio.
+                        {hasUnplacedLyricsOnly
+                          ? `Hay ${projectorManager.lyricsReadiness.unplacedLines} líneas cargadas sin tiempos en la Línea de Tiempo. Puedes dispararlas manualmente al instante desde el Asistente HDMI.`
+                          : 'Esta pista aún no tiene lírica cargada o acaba de ser configurada en Lyric Studio.'}
                       </p>
-                      <div className="flex items-center gap-2 mt-4">
+                      <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
+                        {hasUnplacedLyricsOnly && (
+                          <button
+                            type="button"
+                            onClick={() => setIsProjectorModalOpen(true)}
+                            className="px-4 py-2.5 rounded-xl bg-[#e11d48] hover:bg-[#be123c] text-white font-bold text-xs uppercase tracking-wider transition-all shadow-sm flex items-center gap-2 cursor-pointer active:scale-95"
+                          >
+                            <Monitor size={13} />
+                            <span>Abrir Disparador Manual HDMI</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => refreshSongData()}
@@ -5408,12 +5288,16 @@ function LiveConcertConsole() {
                 </div>
               ) : (
                 <div className="h-full relative z-10 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-black">
-                  {currentHasLyrics ? (
+                  {hasSyncedLyricsForDisplay ? (
                     <LyricVisualizer
                       currentTime={syncedLyricTime}
                       lyrics={effectivePrompterData?.lyrics || []}
                       isPlaying={isPlaying}
-                      settings={effectivePrompterData?.lyric_settings}
+                      songTitle={currentSong?.title}
+                      settings={{
+                        ...(effectivePrompterData?.lyric_settings || {}),
+                        showStandbyTitle: true,
+                      }}
                       bpm={effectivePrompterData?.bpm || 120}
                       firstBeatOffset={syncedLyricFirstBeatOffset}
                       beatTimes={syncedLyricBeatTimes}
@@ -5425,12 +5309,26 @@ function LiveConcertConsole() {
                         <Type size={28} className="text-zinc-600" />
                       </div>
                       <h3 className="text-base font-bold text-zinc-900 uppercase tracking-widest">
-                        Sin letras para proyectar
+                        {hasUnplacedLyricsOnly
+                          ? 'Letras guardadas en Bandeja (Modo Manual disponible)'
+                          : 'Sin letras para proyectar'}
                       </h3>
                       <p className="text-xs text-zinc-500 max-w-sm mt-1.5 font-normal">
-                        Esta pista aún no tiene lírica cargada o acaba de ser configurada en Lyric Studio.
+                        {hasUnplacedLyricsOnly
+                          ? `Hay ${projectorManager.lyricsReadiness.unplacedLines} líneas cargadas sin tiempos. Usa el Asistente HDMI para proyectarlas manualmente al instante.`
+                          : 'Esta pista aún no tiene lírica cargada o acaba de ser configurada en Lyric Studio.'}
                       </p>
-                      <div className="flex items-center gap-2 mt-4">
+                      <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
+                        {hasUnplacedLyricsOnly && (
+                          <button
+                            type="button"
+                            onClick={() => setIsProjectorModalOpen(true)}
+                            className="px-4 py-2.5 rounded-xl bg-[#e11d48] hover:bg-[#be123c] text-white font-bold text-xs uppercase tracking-wider transition-all shadow-sm flex items-center gap-2 cursor-pointer"
+                          >
+                            <Monitor size={13} />
+                            <span>Abrir Disparador Manual HDMI</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => refreshSongData()}
@@ -5541,6 +5439,40 @@ function LiveConcertConsole() {
           setIsEqDrawerOpen(false);
           navigate('/soundcheck');
         }}
+      />
+
+      {/* Asistente Paso a Paso & Cabina En Vivo Proyector HDMI */}
+      <StageProjectorAssistantModal
+        isOpen={isProjectorModalOpen}
+        onClose={() => setIsProjectorModalOpen(false)}
+        songTitle={currentSong?.title || ''}
+        displays={projectorManager.displays}
+        selectedDisplayId={projectorManager.selectedDisplayId}
+        setSelectedDisplayId={projectorManager.setSelectedDisplayId}
+        hasExternalDisplay={projectorManager.hasExternalDisplay}
+        isExtendedHint={projectorManager.isExtendedHint}
+        windowMgmtPermission={projectorManager.windowMgmtPermission}
+        isProjectorConnected={projectorManager.isProjectorConnected}
+        isProjectorFullscreen={projectorManager.isProjectorFullscreen}
+        projectorResolution={projectorManager.projectorResolution}
+        isBlackout={projectorManager.isBlackout}
+        curtainMode={projectorManager.curtainMode}
+        isFrozen={projectorManager.isFrozen}
+        displaySettings={projectorManager.displaySettings}
+        manualLine={projectorManager.manualLine}
+        lyricsReadiness={projectorManager.lyricsReadiness}
+        wirelessStatus={projectorManager.wirelessStatus}
+        projectorError={projectorManager.projectorError}
+        detectDisplays={projectorManager.detectDisplays}
+        launchOrInjectProjector={projectorManager.launchOrInjectProjector}
+        closeProjector={projectorManager.closeProjector}
+        toggleBlackout={projectorManager.toggleBlackout}
+        setCurtain={projectorManager.setCurtain}
+        toggleFreeze={projectorManager.toggleFreeze}
+        updateDisplaySettings={projectorManager.updateDisplaySettings}
+        projectManualLine={projectorManager.projectManualLine}
+        clearManualLine={projectorManager.clearManualLine}
+        requestProjectorFullscreen={projectorManager.requestProjectorFullscreen}
       />
     </div>
   );

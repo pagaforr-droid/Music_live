@@ -94,8 +94,13 @@ import {
   syncLiveSetlistsWithBunker,
 } from '../liveStageLocalBunker';
 import type { LocalMp3TrackMeta } from '../musicianLocalAudioVault';
-import { normalizeLyricsForVisualizer } from '../../components/LyricVisualizer';
 import {
+  normalizeLyricsForVisualizer,
+  renderLyricCanvasFrame,
+} from '../../components/LyricVisualizer';
+import {
+  DEFAULT_PROJECTOR_DISPLAY_SETTINGS,
+  analyzeSongLyricsReadiness,
   buildProjectorSongPayload,
   computeProjectorClockAnchor,
   interpolateProjectorMediaTimeSec,
@@ -371,5 +376,156 @@ describe('Live Concert Stage Bunker (Offline-First) & Smart HDMI Projector', () 
     // 2.0s después sigue en pre-roll (-1.96s); 4.5s después ya cruzó 0.0s a +0.54s sin saltos
     expect(interpolateProjectorMediaTimeSec(anchor, 3000)).toBeCloseTo(-1.96, 4);
     expect(interpolateProjectorMediaTimeSec(anchor, 5500)).toBeCloseTo(0.54, 4);
+  });
+
+  it('7. analyzeSongLyricsReadiness separates unplaced Bandeja drafts from synced timeline lyrics and builds manual slide candidates', () => {
+    const unplacedDraft = {
+      id: 'song-unplaced',
+      title: 'Borrador Sin Ubicar',
+      prompter_data: {
+        lyrics: [
+          { id: 'u1', text: 'Primera estrofa en bandeja', startMs: 0, durationMs: 2500, placed: false },
+          { id: 'u2', text: 'Segunda estrofa en bandeja', startMs: 0, durationMs: 2500, placed: false },
+        ],
+      },
+    };
+    const draftReadiness = analyzeSongLyricsReadiness(unplacedDraft);
+    expect(draftReadiness.status).toBe('unplaced_only');
+    expect(draftReadiness.totalLines).toBe(2);
+    expect(draftReadiness.syncedLines).toBe(0);
+    expect(draftReadiness.unplacedLines).toBe(2);
+    expect(draftReadiness.firstEntrySec).toBeNull();
+    expect(draftReadiness.manualCandidates.map((c) => c.text)).toEqual([
+      'Primera estrofa en bandeja',
+      'Segunda estrofa en bandeja',
+    ]);
+    expect(draftReadiness.manualCandidates[0].nextText).toBe('Segunda estrofa en bandeja');
+
+    const readySong = {
+      id: 'song-ready',
+      title: 'Tema Sincronizado',
+      prompter_data: {
+        lyrics: [
+          { id: 'r1', text: 'Bandeja pendiente', startMs: 0, durationMs: 2000, placed: false },
+          { id: 'r2', text: 'Coro principal', startMs: 14500, durationMs: 3200, placed: true },
+          { id: 'r3', text: 'Línea legada sin flag', time: 6.2, duration: 2.5 },
+        ],
+      },
+    };
+    const readyReadiness = analyzeSongLyricsReadiness(readySong);
+    expect(readyReadiness.status).toBe('ready');
+    expect(readyReadiness.syncedLines).toBe(2);
+    expect(readyReadiness.unplacedLines).toBe(1);
+    expect(readyReadiness.firstEntrySec).toBeCloseTo(6.2, 3);
+
+    expect(analyzeSongLyricsReadiness(null).status).toBe('empty');
+  });
+
+  it('8. buildProjectorSongPayload preserves extended multi-mode, curtain, freeze & section metadata', () => {
+    const song = {
+      id: 'song-ext-1',
+      title: 'Santo Es El Señor',
+      prompter_data: {
+        bpm: 120,
+        sections: [
+          { id: 'sec-1', name: 'INTRO', startTime: 0, endTime: 8 },
+          { id: 'sec-2', name: 'CORO', startTime: 8, endTime: 24 },
+        ],
+        lyrics: [
+          { id: 'l1', text: 'Santo, santo es el Señor', startMs: 8500, durationMs: 3000, placed: true },
+        ],
+      },
+    };
+
+    const manualSlide = { id: 'l1', text: 'Santo, santo es el Señor' };
+    const customSettings = {
+      ...DEFAULT_PROJECTOR_DISPLAY_SETTINGS,
+      displayMode: 'stage_confidence' as const,
+      overscanMarginPct: 6,
+    };
+
+    const payload = buildProjectorSongPayload(song, {
+      currentTimeSec: 9.0,
+      isPlaying: true,
+      isBlackout: false,
+      curtainMode: 'test_pattern',
+      isFrozen: true,
+      displaySettings: customSettings,
+      manualLine: manualSlide,
+    });
+
+    expect(payload.curtainMode).toBe('test_pattern');
+    expect(payload.isFrozen).toBe(true);
+    expect(payload.displaySettings?.displayMode).toBe('stage_confidence');
+    expect(payload.displaySettings?.overscanMarginPct).toBe(6);
+    expect(payload.manualLine?.text).toBe('Santo, santo es el Señor');
+    expect(payload.readinessStatus).toBe('ready');
+    expect(payload.sections).toHaveLength(2);
+    expect(payload.sections?.[1].name).toBe('CORO');
+  });
+
+  it('9. renderLyricCanvasFrame ignores unplaced (placed: false, startMs: 0) Bandeja pile-up and renders Standby Title instead', () => {
+    const drawnTexts: string[] = [];
+    const gradientStub = { addColorStop: () => {} };
+    const baseCtx: Record<string, any> = {
+      measureText: (t: string) => ({ width: (t || '').length * 20 }),
+      fillText: (t: string) => {
+        drawnTexts.push(String(t));
+      },
+      createLinearGradient: () => gradientStub,
+      createRadialGradient: () => gradientStub,
+    };
+    const mockCtx = new Proxy(baseCtx, {
+      get(target, prop) {
+        const key = String(prop);
+        if (key in target) return target[key];
+        return () => {};
+      },
+    }) as unknown as CanvasRenderingContext2D;
+
+    const unplacedOnly = normalizeLyricsForVisualizer([
+      { id: 'b1', text: 'LINEA_BANDEJA_UNO', startMs: 0, durationMs: 2500, placed: false },
+      { id: 'b2', text: 'LINEA_BANDEJA_DOS', startMs: 0, durationMs: 2500, placed: false },
+    ]);
+
+    renderLyricCanvasFrame(mockCtx, 1920, 1080, 0, unplacedOnly, {
+      background: { type: 'obsidian-red', pulseWithBpm: false },
+      songTitle: 'Mi Canción En Escenario',
+      showStandbyTitle: true,
+    });
+
+    const combined = drawnTexts.join(' | ');
+    expect(combined).not.toContain('LINEA_BANDEJA_UNO');
+    expect(combined).not.toContain('LINEA_BANDEJA_DOS');
+    expect(combined).toContain('Mi Canción En Escenario');
+
+    // Legado (placed undefined) sigue dibujando normalmente en t = 1200ms
+    const legacyDrawn: string[] = [];
+    const legacyBase: Record<string, any> = {
+      ...baseCtx,
+      fillText: (t: string) => {
+        legacyDrawn.push(String(t));
+      },
+    };
+    const legacyCtx = new Proxy(legacyBase, {
+      get(target, prop) {
+        const key = String(prop);
+        if (key in target) return target[key];
+        return () => {};
+      },
+    }) as unknown as CanvasRenderingContext2D;
+
+    renderLyricCanvasFrame(
+      legacyCtx,
+      1920,
+      1080,
+      1200,
+      normalizeLyricsForVisualizer([
+        { id: 'leg-1', text: 'LETRA_LEGADA_OK', startMs: 1000, durationMs: 2500 },
+      ]),
+      { background: { type: 'obsidian-red', pulseWithBpm: false } }
+    );
+
+    expect(legacyDrawn.join(' ')).toContain('LETRA_LEGADA_OK');
   });
 });
