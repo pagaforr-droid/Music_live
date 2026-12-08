@@ -18,9 +18,6 @@ import {
   STAGE_EQ_18_BANDS,
   STAGE_EQ_PRESETS,
   STEM_BUS_GROUPS,
-  CONSOLE_PAIR_OPTIONS,
-  CUE_ROUTING_OPTIONS,
-  ALL_CONSOLE_TARGET_OPTIONS,
   StageEqProfile,
   MultiChannelPatchConfig,
   HpfCutoffOption,
@@ -30,7 +27,12 @@ import {
   StemBusGroupId,
   DEFAULT_18_GAINS,
   analyzeStagePatch,
+  compute18BandRtaLevels,
   computeEqAutoHeadroomGain,
+  findMatchingOutputDevice,
+  getAllConsoleTargetOptionsForHardware,
+  getConsolePairOptionsForHardware,
+  getCueRoutingOptionsForHardware,
   resolveStemConsoleTarget,
 } from '../utils/liveConsoleDSP';
 import { StageIoAlertsBanner } from './StageIoAlertsBanner';
@@ -171,17 +173,15 @@ export const StageEqualizerConsole: React.FC<StageEqualizerConsoleProps> = ({
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Barras espectrales FFT en vivo
+      // Barras espectrales FFT en vivo (resolución sub-bin 18 bandas)
       if (fohAnalyser) {
         fohAnalyser.getByteFrequencyData(freqData);
         const sampleRate = fohAnalyser.context.sampleRate || 48000;
-        const binCount = fohAnalyser.frequencyBinCount;
+        const levels = compute18BandRtaLevels(freqData, sampleRate, fohAnalyser.fftSize);
 
-        ctx.fillStyle = 'rgba(225, 29, 72, 0.11)';
-        STAGE_EQ_18_BANDS.forEach((b, idx) => {
-          const bin = Math.min(binCount - 1, Math.max(1, Math.round((b.freq * binCount * 2) / sampleRate)));
-          const val = freqData[bin] / 255;
-          const colW = w / 18;
+        ctx.fillStyle = 'rgba(225, 29, 72, 0.14)';
+        const colW = w / 18;
+        levels.forEach((val, idx) => {
           const x = idx * colW + colW * 0.18;
           const barW = colW * 0.64;
           const barH = val * (h * 0.82);
@@ -248,7 +248,14 @@ export const StageEqualizerConsole: React.FC<StageEqualizerConsoleProps> = ({
 
   if (!isOpen) return null;
 
-  const selectedOutputDevice = audioOutputs.find((d) => d.deviceId === multiChannelPatch.sinkId);
+  const selectedOutputDevice = findMatchingOutputDevice(
+    audioOutputs,
+    multiChannelPatch.sinkId,
+    multiChannelPatch.sinkLabel
+  );
+  const pairOptions = getConsolePairOptionsForHardware(hardwareMaxChannels);
+  const allTargetOptions = getAllConsoleTargetOptionsForHardware(hardwareMaxChannels);
+  const cueOptions = getCueRoutingOptionsForHardware(hardwareMaxChannels);
   const activeOutputLabel =
     selectedOutputDevice?.label ||
     audioOutputs.find((d) => d.deviceId === 'default')?.label ||
@@ -959,7 +966,7 @@ export const StageEqualizerConsole: React.FC<StageEqualizerConsoleProps> = ({
                   }
                   className="w-full bg-white border border-zinc-300 rounded-lg px-2 py-1.5 text-xs font-bold text-zinc-900 outline-none disabled:opacity-50"
                 >
-                  {CUE_ROUTING_OPTIONS.map((opt) => (
+                  {cueOptions.map((opt) => (
                     <option key={opt.value} value={opt.value}>
                       {opt.label}
                     </option>
@@ -985,7 +992,7 @@ export const StageEqualizerConsole: React.FC<StageEqualizerConsoleProps> = ({
                     }
                     className="bg-white border border-zinc-300 rounded-lg px-2.5 py-1 text-xs font-bold text-zinc-900 outline-none"
                   >
-                    {CONSOLE_PAIR_OPTIONS.map((opt) => (
+                    {pairOptions.map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
                       </option>
@@ -1086,7 +1093,7 @@ export const StageEqualizerConsole: React.FC<StageEqualizerConsoleProps> = ({
                           }
                           className="w-full bg-zinc-50 border border-zinc-300 rounded-lg px-2 py-1 text-[10.5px] font-mono font-bold text-zinc-900 outline-none"
                         >
-                          {ALL_CONSOLE_TARGET_OPTIONS.map((opt) => (
+                          {allTargetOptions.map((opt) => (
                             <option key={opt.value} value={opt.value}>
                               {opt.label}
                             </option>
@@ -1129,7 +1136,7 @@ export const StageEqualizerConsole: React.FC<StageEqualizerConsoleProps> = ({
                             <option value="">
                               {inherited.source === 'role_rule' ? 'Regla' : 'Grupo'} ({inherited.target})
                             </option>
-                            {ALL_CONSOLE_TARGET_OPTIONS.map((opt) => (
+                            {allTargetOptions.map((opt) => (
                               <option key={opt.value} value={opt.value}>
                                 {opt.label}
                               </option>

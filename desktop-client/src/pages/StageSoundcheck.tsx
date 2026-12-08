@@ -7,6 +7,7 @@ import {
   BookmarkCheck,
   Check,
   CheckCircle2,
+  ClipboardCopy,
   Cpu,
   Download,
   Headphones,
@@ -31,19 +32,26 @@ import {
 import { supabase } from '../lib/supabase';
 import { detectInstrumentCategory } from '../utils/instrumentIcons';
 import { StageIoAlertsBanner } from '../components/StageIoAlertsBanner';
+import { LoadedStemSummary, StageEqualizerConsole } from '../components/StageEqualizerConsole';
+import {
+  buildOrderedSongsForSetlistFromCatalog,
+  readCachedLiveStageCatalog,
+  readCachedSongStemsMeta,
+  saveCachedSongStemsMeta,
+} from '../services/liveStageLocalBunker';
 import {
   SignalGeneratorHandle,
   TestSignalType,
+  startCueStereoTestGenerator,
   startTestSignalGenerator,
 } from '../utils/soundcheckSynthesis';
 import {
-  ALL_CONSOLE_TARGET_OPTIONS,
-  CONSOLE_PAIR_OPTIONS,
-  CUE_ROUTING_OPTIONS,
   ConsoleTargetAssignment,
+  CueToneMode,
   DEFAULT_STAGE_EQ_PROFILE,
   EqMemoryScope,
   HardwareProbeReport,
+  HpfCutoffOption,
   LIVE_STORAGE_KEYS,
   MultiChannelPatchConfig,
   RoutingMode,
@@ -52,16 +60,26 @@ import {
   STEM_BUS_GROUPS,
   STEM_ROLE_RULES,
   StageBusDspNodes,
+  StageCueToneNodes,
   StageEqProfile,
   StageStemInput,
   StemRuleKey,
   VenueRigProfile,
   analyzeStagePatch,
+  applyCueToneToNodes,
   applyProfileToStageBusDspNodes,
+  compute18BandRtaLevels,
+  computeCueBalanceGains,
   computeRequiredMergerChannels,
+  configureDiscreteMultichannelDestination,
   createStageBusDspNodes,
+  createStageCueToneNodes,
   createStageSafetySoftClipCurve,
+  findMatchingOutputDevice,
   findMatchingVenueProfile,
+  getAllConsoleTargetOptionsForHardware,
+  getConsolePairOptionsForHardware,
+  getCueRoutingOptionsForHardware,
   isDeviceBluetoothSuspect,
   loadNormalizedMultiChannelPatch,
   loadStoredEqScope,
@@ -70,6 +88,7 @@ import {
   loadVenueProfiles,
   mapInstrumentCategoryToBusGroup,
   normalizeMultiChannelPatch,
+  normalizeStageEqProfile,
   notifyStageIoUpdated,
   parseImportedVenueProfilesJson,
   probeAudioHardware,
@@ -129,6 +148,8 @@ export default function StageSoundcheck() {
   const songStemsRef = useRef<SongStemRow[]>([]);
   useEffect(() => { songStemsRef.current = songStems; }, [songStems]);
   const [isLoadingStems, setIsLoadingStems] = useState<boolean>(false);
+  const [hasLoadedSongStems, setHasLoadedSongStems] = useState<boolean>(false);
+  const [isEqModalOpen, setIsEqModalOpen] = useState<boolean>(false);
 
   const activeEqProfile: StageEqProfile =
     eqScope === 'per_song' && selectedSongId && songEqProfiles[selectedSongId]
@@ -138,16 +159,18 @@ export default function StageSoundcheck() {
   useEffect(() => { eqProfileRef.current = activeEqProfile; }, [activeEqProfile]);
 
   const [probeReport, setProbeReport] = useState<HardwareProbeReport | null>(null);
+  const probeReportRef = useRef<HardwareProbeReport | null>(null);
+  useEffect(() => { probeReportRef.current = probeReport; }, [probeReport]);
   const [isScanning, setIsScanning] = useState<boolean>(false);
   const [ctxState, setCtxState] = useState<AudioContextState>('suspended');
   const [sinkStatus, setSinkStatus] = useState<'idle' | 'ok' | 'missing' | 'rejected'>('idle');
+  const [driverClampedNotice, setDriverClampedNotice] = useState<string | null>(null);
 
   // Test Signal State (meter values mutate via DOM refs for zero-re-render 60 FPS performance)
   const [signalType, setSignalType] = useState<TestSignalType>('tone');
   const [activeTestTarget, setActiveTestTarget] = useState<string | null>(null);
   const [isWalkTestActive, setIsWalkTestActive] = useState<boolean>(false);
   const [testVolume, setTestVolume] = useState<number>(0.45);
-  const [polarityInvertR, setPolarityInvertR] = useState<boolean>(false);
 
   // Venue Profiles & UI subpanels
   const [venueProfiles, setVenueProfiles] = useState<VenueRigProfile[]>(() => loadVenueProfiles());
@@ -158,9 +181,13 @@ export default function StageSoundcheck() {
 
   // Audio & Real-Time Metering Refs
   const testCtxRef = useRef<AudioContext | null>(null);
+  const testCtxSinkIdRef = useRef<string | null>(null);
   const masterTestGainRef = useRef<GainNode | null>(null);
   const fohRightPolarityGainRef = useRef<GainNode | null>(null);
   const testFohDspRef = useRef<StageBusDspNodes | null>(null);
+  const testCueToneNodesRef = useRef<StageCueToneNodes[]>([]);
+  const testCueLeftGainRef = useRef<GainNode | null>(null);
+  const testCueRightGainRef = useRef<GainNode | null>(null);
   const testSafetyCurveRef = useRef<Float32Array<ArrayBuffer> | null>(null);
   const testAnalyserRef = useRef<AnalyserNode | null>(null);
   const testLeftAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -173,11 +200,18 @@ export default function StageSoundcheck() {
   const toastTimerRef = useRef<number | null>(null);
   const deviceChangeDebounceRef = useRef<number | null>(null);
   const profileImportInputRef = useRef<HTMLInputElement | null>(null);
+  const lastActiveTestSpecRef = useRef<{
+    targetKey: string;
+    mode: 'single_channel' | 'cue_isolation' | 'foh_dsp' | 'stem_group';
+    channelIdx0: number;
+    stemGroupTarget?: ConsoleTargetAssignment;
+  } | null>(null);
 
   // Zero-re-render DOM refs for live instrumentation
   const meterBarRef = useRef<HTMLDivElement | null>(null);
   const peakHoldBarRef = useRef<HTMLDivElement | null>(null);
   const dbReadoutRef = useRef<HTMLSpanElement | null>(null);
+  const rmsReadoutRef = useRef<HTMLSpanElement | null>(null);
   const clipBadgeRef = useRef<HTMLButtonElement | null>(null);
   const phaseBarRef = useRef<HTMLDivElement | null>(null);
   const phaseTextRef = useRef<HTMLSpanElement | null>(null);
@@ -228,17 +262,8 @@ export default function StageSoundcheck() {
     notifyStageIoUpdated('soundcheck');
   };
 
-  const commitEqPreset = (presetId: string) => {
-    const found = STAGE_EQ_PRESETS.find((p) => p.id === presetId);
-    if (!found) return;
-    const base = eqProfileRef.current;
-    const next: StageEqProfile = {
-      ...base,
-      enabled: true,
-      presetId: found.id,
-      hpfFreq: found.hpfFreq,
-      gains: [...found.gains],
-    };
+  const commitEqProfile = (updater: (prev: StageEqProfile) => StageEqProfile) => {
+    const next = normalizeStageEqProfile(updater(eqProfileRef.current));
     eqProfileRef.current = next;
 
     if (eqScopeRef.current === 'per_song' && selectedSongId) {
@@ -254,6 +279,18 @@ export default function StageSoundcheck() {
       } catch {}
     }
     notifyStageIoUpdated('soundcheck');
+  };
+
+  const commitEqPreset = (presetId: string) => {
+    const found = STAGE_EQ_PRESETS.find((p) => p.id === presetId);
+    if (!found) return;
+    commitEqProfile((base) => ({
+      ...base,
+      enabled: true,
+      presetId: found.id,
+      hpfFreq: found.hpfFreq,
+      gains: [...found.gains],
+    }));
     showToast(`Preset EQ "${found.name}" aplicado para Live Concert`);
   };
 
@@ -287,7 +324,7 @@ export default function StageSoundcheck() {
     );
   }, []);
 
-  // Sincronizar nivel de prueba y polaridad R en tiempo real sin cortar el audio
+  // Sincronizar nivel de prueba, polaridad R de patch y balance CUE / tono CUE en tiempo real sin cortar el audio
   useEffect(() => {
     if (masterTestGainRef.current && testCtxRef.current && testCtxRef.current.state !== 'closed') {
       const targetGain = signalType === 'cal_minus18' ? 1.0 : testVolume;
@@ -296,56 +333,146 @@ export default function StageSoundcheck() {
   }, [testVolume, signalType]);
 
   useEffect(() => {
+    const isSplitMode =
+      routingMode === 'StereoSplit' ||
+      (routingMode === 'MultiChannel' && (probeReport?.devices.find((d) => d.deviceId === patch.sinkId || (patch.sinkId === '' && d.isDefault))?.maxChannels || 2) < 4);
     if (fohRightPolarityGainRef.current && testCtxRef.current && testCtxRef.current.state !== 'closed') {
+      const invert = !isSplitMode && Boolean(patch.fohPolarityInvertR);
       fohRightPolarityGainRef.current.gain.setTargetAtTime(
-        polarityInvertR ? -1 : 1,
+        invert ? -1 : 1,
         testCtxRef.current.currentTime,
         0.015
       );
     }
-  }, [polarityInvertR]);
+  }, [patch.fohPolarityInvertR, routingMode, patch.sinkId, probeReport]);
 
-  // Actualizar el EQ de 18 bandas en vivo si está sonando "Probar Bus FOH (con EQ 18B)"
   useEffect(() => {
-    if (testFohDspRef.current && testCtxRef.current && testCtxRef.current.state !== 'closed') {
+    if (testCtxRef.current && testCtxRef.current.state !== 'closed') {
+      const { leftGain, rightGain } = computeCueBalanceGains(patch.cueBalance);
+      if (testCueLeftGainRef.current) {
+        testCueLeftGainRef.current.gain.setTargetAtTime(leftGain, testCtxRef.current.currentTime, 0.02);
+      }
+      if (testCueRightGainRef.current) {
+        testCueRightGainRef.current.gain.setTargetAtTime(rightGain, testCtxRef.current.currentTime, 0.02);
+      }
+    }
+  }, [patch.cueBalance]);
+
+  // Actualizar el EQ de 18 bandas y Tono CUE en vivo mientras suena la prueba
+  useEffect(() => {
+    const ctx = testCtxRef.current;
+    if (!ctx || ctx.state === 'closed') return;
+    if (testFohDspRef.current) {
       if (!testSafetyCurveRef.current) {
         testSafetyCurveRef.current = createStageSafetySoftClipCurve(-0.3);
       }
       applyProfileToStageBusDspNodes(
-        testCtxRef.current,
+        ctx,
         testFohDspRef.current,
         activeEqProfile,
         testSafetyCurveRef.current
       );
     }
+    testCueToneNodesRef.current.forEach((nodes) => {
+      applyCueToneToNodes(ctx, nodes, activeEqProfile.cueTone);
+    });
   }, [activeEqProfile]);
 
   const ensureTestContext = async (): Promise<{ ctx: AudioContext; sinkApplied: boolean }> => {
+    const rawSinkId = patchRef.current.sinkId;
+    const desiredSink = !rawSinkId || rawSinkId === 'default' ? '' : rawSinkId;
+
+    if (
+      testCtxRef.current &&
+      testCtxRef.current.state !== 'closed' &&
+      testCtxSinkIdRef.current !== desiredSink
+    ) {
+      try {
+        await testCtxRef.current.close();
+      } catch {}
+      testCtxRef.current = null;
+      testCtxSinkIdRef.current = null;
+    }
+
     if (!testCtxRef.current || testCtxRef.current.state === 'closed') {
       const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-      const newCtx = new AudioContextClass();
+      let newCtx: AudioContext;
+      try {
+        newCtx = new AudioContextClass(
+          desiredSink
+            ? ({ sinkId: desiredSink, latencyHint: 'interactive' } as any)
+            : { latencyHint: 'interactive' }
+        );
+      } catch {
+        try {
+          newCtx = new AudioContextClass({ latencyHint: 'interactive' });
+        } catch {
+          newCtx = new AudioContextClass();
+        }
+      }
       newCtx.onstatechange = () => {
         setCtxState(newCtx.state);
       };
       testCtxRef.current = newCtx;
+      testCtxSinkIdRef.current = desiredSink;
     }
+
     const ctx = testCtxRef.current;
     if (ctx.state === 'suspended') {
       try {
         await ctx.resume();
       } catch {}
     }
-    const sinkId = patchRef.current.sinkId;
+
     let sinkApplied = true;
-    if (typeof (ctx as any).setSinkId === 'function' && sinkId !== undefined) {
+    if (typeof (ctx as any).setSinkId === 'function' && (ctx as any).sinkId !== desiredSink) {
       try {
-        await (ctx as any).setSinkId(sinkId === 'default' ? '' : sinkId);
-        setSinkStatus(sinkId ? 'ok' : 'idle');
+        await (ctx as any).setSinkId(desiredSink);
+        setSinkStatus(desiredSink ? 'ok' : 'idle');
       } catch {
         sinkApplied = false;
         setSinkStatus('rejected');
       }
+    } else if (desiredSink) {
+      setSinkStatus('ok');
+    } else {
+      setSinkStatus('idle');
     }
+
+    // Actualizar en caliente si el gesto del usuario desbloqueó canales o frecuencia nativa reales
+    const liveMaxCh = ctx.destination?.maxChannelCount || 2;
+    const liveSr = ctx.sampleRate || 48000;
+    const liveLatMs =
+      Math.round((((ctx as any).baseLatency || 0) + ((ctx as any).outputLatency || 0)) * 1000 * 10) /
+      10;
+    setProbeReport((prev) => {
+      if (!prev) return prev;
+      let changed = false;
+      const nextDevices = prev.devices.map((d) => {
+        const isMatch =
+          (desiredSink && d.deviceId === desiredSink) || (!desiredSink && d.isDefault);
+        if (!isMatch) return d;
+        if (d.maxChannels !== liveMaxCh || d.sampleRate !== liveSr) {
+          changed = true;
+          return {
+            ...d,
+            maxChannels: liveMaxCh,
+            sampleRate: liveSr,
+            latencyMs: liveLatMs > 0 ? liveLatMs : d.latencyMs,
+          };
+        }
+        return d;
+      });
+      if (!changed) return prev;
+      const bestMax = nextDevices.reduce((m, d) => Math.max(m, d.maxChannels), 2);
+      return {
+        ...prev,
+        devices: nextDevices,
+        bestMaxChannels: bestMax,
+        rigTier: bestMax >= 4 ? 'multichannel_pro' : prev.rigTier,
+      };
+    });
+
     setCtxState(ctx.state);
     return { ctx, sinkApplied };
   };
@@ -355,6 +482,7 @@ export default function StageSoundcheck() {
     if (meterBarRef.current) meterBarRef.current.style.width = '0%';
     if (peakHoldBarRef.current) peakHoldBarRef.current.style.left = '0%';
     if (dbReadoutRef.current) dbReadoutRef.current.textContent = '-∞ dBFS';
+    if (rmsReadoutRef.current) rmsReadoutRef.current.textContent = 'RMS -∞';
     if (clipBadgeRef.current) {
       clipBadgeRef.current.dataset.clipped = 'false';
       clipBadgeRef.current.classList.remove('bg-rose-600', 'text-white', 'border-rose-500');
@@ -373,6 +501,9 @@ export default function StageSoundcheck() {
       walkTestTimerRef.current = null;
       setIsWalkTestActive(false);
     }
+    if (!keepWalkTest) {
+      lastActiveTestSpecRef.current = null;
+    }
     if (testMeterRafRef.current) {
       cancelAnimationFrame(testMeterRafRef.current);
       testMeterRafRef.current = 0;
@@ -390,9 +521,13 @@ export default function StageSoundcheck() {
     masterTestGainRef.current = null;
     fohRightPolarityGainRef.current = null;
     testFohDspRef.current = null;
+    testCueToneNodesRef.current = [];
+    testCueLeftGainRef.current = null;
+    testCueRightGainRef.current = null;
     testAnalyserRef.current = null;
     testLeftAnalyserRef.current = null;
     testRightAnalyserRef.current = null;
+    setDriverClampedNotice(null);
     setActiveTestTarget(null);
     resetMeterDom();
   };
@@ -414,19 +549,20 @@ export default function StageSoundcheck() {
 
       const currentPatch = patchRef.current;
       if (currentPatch.sinkId && currentPatch.sinkId !== 'default') {
-        const existsById = report.devices.some((d) => d.deviceId === currentPatch.sinkId);
-        if (existsById) {
-          setSinkStatus('ok');
-        } else if (currentPatch.sinkLabel) {
-          const byLabel = report.devices.find(
-            (d) => d.label && d.label.toLowerCase() === currentPatch.sinkLabel?.toLowerCase()
-          );
-          if (byLabel) {
-            commitPatch((prev) => ({ ...prev, sinkId: byLabel.deviceId }));
-            setSinkStatus('ok');
-          } else {
-            setSinkStatus('missing');
+        const matched = findMatchingOutputDevice(
+          report.devices,
+          currentPatch.sinkId,
+          currentPatch.sinkLabel
+        );
+        if (matched) {
+          if (matched.deviceId !== currentPatch.sinkId || matched.label !== currentPatch.sinkLabel) {
+            commitPatch((prev) => ({
+              ...prev,
+              sinkId: matched.deviceId === 'default' ? '' : matched.deviceId,
+              sinkLabel: matched.label,
+            }));
           }
+          setSinkStatus('ok');
         } else {
           setSinkStatus('missing');
         }
@@ -465,33 +601,66 @@ export default function StageSoundcheck() {
   }, []);
 
   const fetchAvailableSongs = async () => {
+    // 1. Offline-First: poblar de inmediato desde el Stage Bunker local si existe
+    try {
+      const cachedCatalog = await readCachedLiveStageCatalog();
+      const savedSetlistId = sessionStorage.getItem('tandu_active_setlist_id');
+      const targetSetlistId =
+        savedSetlistId && cachedCatalog?.setlists?.some((s: any) => s.id === savedSetlistId)
+          ? savedSetlistId
+          : cachedCatalog?.setlists?.[0]?.id;
+      if (cachedCatalog && targetSetlistId) {
+        const cachedSongs = buildOrderedSongsForSetlistFromCatalog(cachedCatalog, targetSetlistId)
+          .filter((s: any) => s?.id)
+          .map((s: any) => ({ id: s.id, title: s.title || 'Sin título' }));
+        if (cachedSongs.length > 0) {
+          setSongs(cachedSongs);
+          setSelectedSongId((prev) => prev || cachedSongs[0].id);
+        }
+      }
+    } catch {}
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+    const raceWithTimeout = <T,>(promise: PromiseLike<T>, ms = 4500): Promise<T> =>
+      Promise.race([
+        Promise.resolve(promise),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error('timeout')), ms)),
+      ]);
+
     try {
       const activeSetlistId = sessionStorage.getItem('tandu_active_setlist_id');
       if (activeSetlistId) {
-        const { data } = await supabase
-          .from('setlist_songs')
-          .select('song:songs(id, title)')
-          .eq('setlist_id', activeSetlistId)
-          .order('position', { ascending: true });
+        const { data }: any = await raceWithTimeout(
+          supabase
+            .from('setlist_songs')
+            .select('song:songs(id, title)')
+            .eq('setlist_id', activeSetlistId)
+            .order('position', { ascending: true })
+        );
         if (data && data.length > 0) {
           const list = data
             .map((r: any) => r.song)
             .filter(Boolean)
             .map((s: any) => ({ id: s.id, title: s.title }));
           setSongs(list);
-          if (list.length > 0) setSelectedSongId(list[0].id);
+          if (list.length > 0) {
+            setSelectedSongId((prev) =>
+              prev && list.some((x: SongOption) => x.id === prev) ? prev : list[0].id
+            );
+          }
           return;
         }
       }
 
-      const { data: fallbackSongs } = await supabase
-        .from('songs')
-        .select('id, title')
-        .eq('band_id', FAKE_BAND_ID)
-        .order('title');
+      const { data: fallbackSongs }: any = await raceWithTimeout(
+        supabase.from('songs').select('id, title').eq('band_id', FAKE_BAND_ID).order('title')
+      );
       if (fallbackSongs && fallbackSongs.length > 0) {
         setSongs(fallbackSongs);
-        setSelectedSongId(fallbackSongs[0].id);
+        setSelectedSongId((prev) =>
+          prev && fallbackSongs.some((x: SongOption) => x.id === prev) ? prev : fallbackSongs[0].id
+        );
       }
     } catch {}
   };
@@ -499,40 +668,69 @@ export default function StageSoundcheck() {
   useEffect(() => {
     if (!selectedSongId) {
       setSongStems([]);
+      setHasLoadedSongStems(false);
       return;
     }
     let cancelled = false;
+    const applyRawStemRows = (rows: any[]) => {
+      const hasSep = rows.length > 1 && rows.some((r: any) => !r.metadata?.is_master);
+      const filtered: SongStemRow[] = rows
+        .filter((r: any) => {
+          const lower = (r.name || '').toLowerCase();
+          if (lower.includes('click') || lower.includes('metronomo') || lower.includes('cue') || lower.includes('guia')) {
+            return false;
+          }
+          if (hasSep && r.metadata?.is_master) return false;
+          if (r.metadata?.muted === true) return false;
+          return true;
+        })
+        .map((r: any) => {
+          const category = detectInstrumentCategory(r.name || '', r.metadata?.instrument_icon);
+          return {
+            id: r.id,
+            name: r.name,
+            category,
+            group: mapInstrumentCategoryToBusGroup(category),
+          };
+        });
+      setSongStems(filtered);
+      setHasLoadedSongStems(true);
+    };
+
     (async () => {
       setIsLoadingStems(true);
+      setHasLoadedSongStems(false);
+      let hadCacheHit = false;
       try {
-        const { data } = await supabase
-          .from('stems')
-          .select('id, name, metadata')
-          .eq('song_id', selectedSongId)
-          .order('name');
+        const cachedRows = await readCachedSongStemsMeta(selectedSongId);
+        if (!cancelled && Array.isArray(cachedRows)) {
+          hadCacheHit = true;
+          applyRawStemRows(cachedRows);
+        }
+
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          if (!hadCacheHit && !cancelled) setHasLoadedSongStems(false);
+          return;
+        }
+
+        const { data }: any = await Promise.race([
+          Promise.resolve(
+            supabase
+              .from('stems')
+              .select('id, name, metadata')
+              .eq('song_id', selectedSongId)
+              .order('name')
+          ),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error('timeout')), 4500)),
+        ]);
         if (cancelled) return;
-        const rows = data || [];
-        const hasSep = rows.length > 1 && rows.some((r: any) => !r.metadata?.is_master);
-        const filtered: SongStemRow[] = rows
-          .filter((r: any) => {
-            const lower = (r.name || '').toLowerCase();
-            if (lower.includes('click') || lower.includes('metronomo') || lower.includes('cue') || lower.includes('guia')) {
-              return false;
-            }
-            if (hasSep && r.metadata?.is_master) return false;
-            if (r.metadata?.muted === true) return false;
-            return true;
-          })
-          .map((r: any) => {
-            const category = detectInstrumentCategory(r.name || '', r.metadata?.instrument_icon);
-            return {
-              id: r.id,
-              name: r.name,
-              category,
-              group: mapInstrumentCategoryToBusGroup(category),
-            };
-          });
-        setSongStems(filtered);
+        const rows = Array.isArray(data) ? data : [];
+        await saveCachedSongStemsMeta(selectedSongId, rows).catch(() => {});
+        applyRawStemRows(rows);
+      } catch {
+        if (!cancelled && !hadCacheHit) {
+          setHasLoadedSongStems(false);
+        }
       } finally {
         if (!cancelled) setIsLoadingStems(false);
       }
@@ -545,13 +743,22 @@ export default function StageSoundcheck() {
   const savedDeviceFound =
     !patch.sinkId ||
     patch.sinkId === 'default' ||
-    Boolean(probeReport?.devices.some((d) => d.deviceId === patch.sinkId));
+    Boolean(findMatchingOutputDevice(probeReport?.devices || [], patch.sinkId, patch.sinkLabel));
 
   const activeDevice =
-    probeReport?.devices.find((d) => d.deviceId === patch.sinkId) ||
+    findMatchingOutputDevice(probeReport?.devices || [], patch.sinkId, patch.sinkLabel) ||
     probeReport?.devices.find((d) => d.isDefault) ||
     probeReport?.devices[0];
   const detectedMaxChannels = activeDevice?.maxChannels || 2;
+  const bestAvailableMultichannelDevice =
+    (probeReport?.devices || [])
+      .filter(
+        (d) =>
+          d.maxChannels >= 4 &&
+          !isDeviceBluetoothSuspect(d.label, d.latencyMs, patch.trustedWiredDeviceLabels)
+      )
+      .sort((a, b) => b.maxChannels - a.maxChannels)[0] || null;
+
   const effectiveSinkStatus: 'idle' | 'ok' | 'missing' | 'rejected' =
     sinkStatus === 'rejected'
       ? 'rejected'
@@ -573,7 +780,7 @@ export default function StageSoundcheck() {
   };
 
   /**
-   * Medición 60 FPS sin re-render de React: dBFS + Peak-Hold + Clip Latch + Correlación L/R + RTA 18B
+   * Medición 60 FPS sin re-render de React: Peak + RMS dBFS + Peak-Hold + Clip Latch + Correlación L/R + RTA 18B (4096-pt)
    */
   const startRealMeterLoop = (
     analyser: AnalyserNode,
@@ -589,12 +796,17 @@ export default function StageSoundcheck() {
     const tick = () => {
       analyser.getFloatTimeDomainData(timeBuf);
       let peak = 0;
+      let sumSq = 0;
       for (let i = 0; i < timeBuf.length; i++) {
-        const a = Math.abs(timeBuf[i]);
+        const s = timeBuf[i];
+        const a = Math.abs(s);
         if (a > peak) peak = a;
+        sumSq += s * s;
       }
 
+      const rms = Math.sqrt(sumSq / Math.max(1, timeBuf.length));
       const db = peak > 0.00003 ? Math.max(-90, 20 * Math.log10(peak)) : -90;
+      const rmsDb = rms > 0.00003 ? Math.max(-90, 20 * Math.log10(rms)) : -90;
       const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
       const nowMs = performance.now();
 
@@ -615,6 +827,9 @@ export default function StageSoundcheck() {
         dbReadoutRef.current.textContent = db <= -89 ? '-∞ dBFS' : `${db.toFixed(1)} dBFS`;
         dbReadoutRef.current.classList.toggle('text-rose-400', db >= -1);
         dbReadoutRef.current.classList.toggle('text-emerald-400', db < -1);
+      }
+      if (rmsReadoutRef.current) {
+        rmsReadoutRef.current.textContent = rmsDb <= -89 ? 'RMS -∞' : `RMS ${rmsDb.toFixed(1)}`;
       }
       if (clipBadgeRef.current && ph.clipped && clipBadgeRef.current.dataset.clipped !== 'true') {
         clipBadgeRef.current.dataset.clipped = 'true';
@@ -650,7 +865,7 @@ export default function StageSoundcheck() {
         phaseTextRef.current.classList.toggle('text-emerald-400', corr >= -0.2);
       }
 
-      // Mini RTA 18 Bandas en vivo
+      // Mini RTA 18 Bandas con resolución sub-bin en graves (4096-pt)
       const canvas = rtaCanvasRef.current;
       if (canvas) {
         const c2d = canvas.getContext('2d');
@@ -668,11 +883,9 @@ export default function StageSoundcheck() {
           c2d.stroke();
 
           const sampleRate = analyser.context.sampleRate || 48000;
-          const binCount = analyser.frequencyBinCount;
+          const levels = compute18BandRtaLevels(freqBuf, sampleRate, analyser.fftSize);
           const colW = w / STAGE_EQ_18_BANDS.length;
-          STAGE_EQ_18_BANDS.forEach((b, idx) => {
-            const bin = Math.min(binCount - 1, Math.max(1, Math.round((b.freq * binCount * 2) / sampleRate)));
-            const v = freqBuf[bin] / 255;
+          levels.forEach((v, idx) => {
             const barH = Math.max(2, v * (h - 6));
             c2d.fillStyle = v > 0.78 ? '#fb7185' : '#34d399';
             c2d.fillRect(idx * colW + 2, h - barH, Math.max(3, colW - 4), barH);
@@ -686,15 +899,21 @@ export default function StageSoundcheck() {
   };
 
   /**
-   * Genera señal de prueba quirúrgica hacia canales discretos exactos o Bus FOH + EQ 18B.
+   * Genera señal de prueba quirúrgica hacia canales discretos exactos, grupos de Stems, Bus FOH + EQ 18B o CUE Estéreo Aislado.
    */
   const playDiscreteTestSignal = async (
     targetKey: string,
-    mode: 'single_channel' | 'cue_isolation' | 'foh_dsp',
+    mode: 'single_channel' | 'cue_isolation' | 'foh_dsp' | 'stem_group',
     channelIdx0 = 0,
-    opts?: { preserveWalkTest?: boolean; includeChannelIdPips?: boolean; overrideSignal?: TestSignalType }
+    opts?: {
+      preserveWalkTest?: boolean;
+      includeChannelIdPips?: boolean;
+      overrideSignal?: TestSignalType;
+      stemGroupTarget?: ConsoleTargetAssignment;
+      forceRestart?: boolean;
+    }
   ): Promise<boolean> => {
-    if (!opts?.preserveWalkTest && activeTestTarget === targetKey) {
+    if (!opts?.preserveWalkTest && !opts?.forceRestart && activeTestTarget === targetKey) {
       stopTestSignal();
       return false;
     }
@@ -711,24 +930,23 @@ export default function StageSoundcheck() {
       return false;
     }
 
-    const chosenSignal: TestSignalType =
-      opts?.overrideSignal || (mode === 'cue_isolation' ? 'click' : signalType);
+    const chosenSignal: TestSignalType = opts?.overrideSignal || signalType;
 
     const masterTestGain = ctx.createGain();
     masterTestGain.gain.value = chosenSignal === 'cal_minus18' ? 1.0 : testVolume;
     masterTestGainRef.current = masterTestGain;
 
     const analyser = ctx.createAnalyser();
-    analyser.fftSize = 1024;
+    analyser.fftSize = 4096;
     analyser.smoothingTimeConstant = 0.72;
     testAnalyserRef.current = analyser;
 
     let merger: ChannelMergerNode | null = null;
-    let panner: StereoPannerNode | null = null;
     let fohRightPol: GainNode | null = null;
     let fohDspNodes: StageBusDspNodes | null = null;
     let leftAnalyser: AnalyserNode | null = null;
     let rightAnalyser: AnalyserNode | null = null;
+    let cueIsoHandle: SignalGeneratorHandle | null = null;
     const extraCleanupNodes: AudioNode[] = [];
 
     const currentPatch = patchRef.current;
@@ -736,50 +954,132 @@ export default function StageSoundcheck() {
     const currentEq = eqProfileRef.current;
 
     if (mode === 'cue_isolation') {
+      const { leftGain: cueLVol, rightGain: cueRVol } = computeCueBalanceGains(currentPatch.cueBalance);
+      const clickInput = ctx.createGain();
+      const guideInput = ctx.createGain();
+      const cueBalL = ctx.createGain();
+      cueBalL.gain.value = cueLVol;
+      const cueBalR = ctx.createGain();
+      cueBalR.gain.value = cueRVol;
+      testCueLeftGainRef.current = cueBalL;
+      testCueRightGainRef.current = cueBalR;
+
+      const toneL = createStageCueToneNodes(ctx);
+      const toneR = createStageCueToneNodes(ctx);
+      applyCueToneToNodes(ctx, toneL, currentEq.cueTone);
+      applyCueToneToNodes(ctx, toneR, currentEq.cueTone);
+      testCueToneNodesRef.current = [toneL, toneR];
+
+      clickInput.connect(cueBalL);
+      guideInput.connect(cueBalR);
+      cueBalL.connect(toneL.input);
+      cueBalR.connect(toneR.input);
+
+      const cueBusMerger = ctx.createChannelMerger(2);
+      const cueBusSplitter = ctx.createChannelSplitter(2);
+      toneL.output.connect(cueBusMerger, 0, 0);
+      toneR.output.connect(cueBusMerger, 0, 1);
+      cueBusMerger.connect(masterTestGain);
       masterTestGain.connect(analyser);
+      masterTestGain.connect(cueBusSplitter);
+
+      extraCleanupNodes.push(
+        clickInput,
+        guideInput,
+        cueBalL,
+        cueBalR,
+        toneL.lowpass,
+        toneL.peak,
+        toneR.lowpass,
+        toneR.peak,
+        cueBusMerger,
+        cueBusSplitter
+      );
+
       if (currentRouting === 'MultiChannel' && maxCh >= 4) {
         const reqCh = Math.min(
           maxCh,
           computeRequiredMergerChannels(currentPatch, maxCh, songStemsRef.current)
         );
-        try {
-          ctx.destination.channelInterpretation = 'discrete';
-          ctx.destination.channelCountMode = 'explicit';
-          ctx.destination.channelCount = reqCh;
-        } catch {}
-        merger = ctx.createChannelMerger(reqCh);
+        const destCfg = configureDiscreteMultichannelDestination(ctx, reqCh);
+        if (destCfg.driverClamped) {
+          setDriverClampedNotice(
+            `Driver limitó la salida a ${destCfg.activeChannels}ch (solicitados ${destCfg.requestedChannels}ch).`
+          );
+        }
+        merger = ctx.createChannelMerger(destCfg.activeChannels);
         merger.channelInterpretation = 'discrete';
         merger.connect(ctx.destination);
 
-        const cuePatch = resolveCueIndices(currentPatch.cueRouting, reqCh);
-        analyser.connect(merger, 0, cuePatch.leftIdx);
-        if (!cuePatch.isMono && cuePatch.rightIdx !== cuePatch.leftIdx) {
-          analyser.connect(merger, 0, cuePatch.rightIdx);
+        const cuePatch = resolveCueIndices(currentPatch.cueRouting, destCfg.activeChannels);
+        if (cuePatch.isMono) {
+          const monoSum = ctx.createGain();
+          monoSum.gain.value = 0.707;
+          cueBusSplitter.connect(monoSum, 0);
+          cueBusSplitter.connect(monoSum, 1);
+          monoSum.connect(merger, 0, cuePatch.leftIdx);
+          extraCleanupNodes.push(monoSum);
+        } else {
+          cueBusSplitter.connect(merger, 0, cuePatch.leftIdx);
+          cueBusSplitter.connect(merger, 1, cuePatch.rightIdx);
         }
+      } else if (currentRouting === 'StereoSplit' || (currentRouting === 'MultiChannel' && maxCh < 4)) {
+        try {
+          ctx.destination.channelInterpretation = 'discrete';
+          ctx.destination.channelCountMode = 'explicit';
+          ctx.destination.channelCount = Math.min(2, maxCh);
+        } catch {}
+        merger = ctx.createChannelMerger(2);
+        merger.channelInterpretation = 'discrete';
+        merger.connect(ctx.destination);
+        const monoSum = ctx.createGain();
+        monoSum.gain.value = 0.707;
+        cueBusSplitter.connect(monoSum, 0);
+        cueBusSplitter.connect(monoSum, 1);
+        // Solo Canal 0 (L = Músicos); Canal 1 (R = Público) queda en silencio absoluto
+        monoSum.connect(merger, 0, 0);
+        extraCleanupNodes.push(monoSum);
       } else {
         try {
           ctx.destination.channelInterpretation = 'speakers';
           ctx.destination.channelCountMode = 'explicit';
           ctx.destination.channelCount = Math.min(2, maxCh);
         } catch {}
-        panner = ctx.createStereoPanner();
-        panner.pan.value = currentRouting === 'StereoSplit' ? -1 : 0;
-        analyser.connect(panner);
-        panner.connect(ctx.destination);
+        merger = ctx.createChannelMerger(2);
+        merger.channelInterpretation = 'speakers';
+        merger.connect(ctx.destination);
+        cueBusSplitter.connect(merger, 0, 0);
+        cueBusSplitter.connect(merger, 1, 1);
       }
-    } else if (mode === 'foh_dsp') {
-      if (!testSafetyCurveRef.current) {
-        testSafetyCurveRef.current = createStageSafetySoftClipCurve(-0.3);
-      }
-      fohDspNodes = createStageBusDspNodes(ctx, testSafetyCurveRef.current);
-      applyProfileToStageBusDspNodes(ctx, fohDspNodes, currentEq, testSafetyCurveRef.current);
-      testFohDspRef.current = fohDspNodes;
 
-      masterTestGain.connect(fohDspNodes.hpf);
-      fohDspNodes.output.connect(analyser);
+      cueIsoHandle = startCueStereoTestGenerator(ctx, clickInput, guideInput, {
+        isActive: () => Boolean(testCtxRef.current && testCtxRef.current.state === 'running'),
+      });
+      activeGeneratorRef.current = cueIsoHandle;
+    } else if (mode === 'foh_dsp' || mode === 'stem_group') {
+      const useEqAndLimiter =
+        mode === 'foh_dsp' ? true : Boolean(currentPatch.applyEqToStems);
+
+      let postSignal: AudioNode = masterTestGain;
+      if (useEqAndLimiter) {
+        if (!testSafetyCurveRef.current) {
+          testSafetyCurveRef.current = createStageSafetySoftClipCurve(-0.3);
+        }
+        fohDspNodes = createStageBusDspNodes(ctx, testSafetyCurveRef.current);
+        applyProfileToStageBusDspNodes(ctx, fohDspNodes, currentEq, testSafetyCurveRef.current);
+        testFohDspRef.current = fohDspNodes;
+        masterTestGain.connect(fohDspNodes.hpf);
+        postSignal = fohDspNodes.output;
+      }
+
+      postSignal.connect(analyser);
+
+      const isSplitActive =
+        currentRouting === 'StereoSplit' || (currentRouting === 'MultiChannel' && maxCh < 4);
+      const shouldInvertR = !isSplitActive && Boolean(currentPatch.fohPolarityInvertR);
 
       fohRightPol = ctx.createGain();
-      fohRightPol.gain.value = polarityInvertR ? -1 : 1;
+      fohRightPol.gain.value = shouldInvertR ? -1 : 1;
       fohRightPolarityGainRef.current = fohRightPol;
 
       const leftPass = ctx.createGain();
@@ -806,12 +1106,13 @@ export default function StageSoundcheck() {
           maxCh,
           computeRequiredMergerChannels(currentPatch, maxCh, songStemsRef.current)
         );
-        try {
-          ctx.destination.channelInterpretation = 'discrete';
-          ctx.destination.channelCountMode = 'explicit';
-          ctx.destination.channelCount = reqCh;
-        } catch {}
-        merger = ctx.createChannelMerger(reqCh);
+        const destCfg = configureDiscreteMultichannelDestination(ctx, reqCh);
+        if (destCfg.driverClamped) {
+          setDriverClampedNotice(
+            `Driver limitó la salida a ${destCfg.activeChannels}ch (solicitados ${destCfg.requestedChannels}ch).`
+          );
+        }
+        merger = ctx.createChannelMerger(destCfg.activeChannels);
         merger.channelInterpretation = 'discrete';
         merger.connect(ctx.destination);
 
@@ -820,14 +1121,16 @@ export default function StageSoundcheck() {
         extraCleanupNodes.push(splitter);
 
         const fohTestTarget: ConsoleTargetAssignment =
-          currentPatch.consoleBusMode === 'multitrack_stems' && songStemsRef.current.length > 0
+          mode === 'stem_group' && opts?.stemGroupTarget
+            ? opts.stemGroupTarget
+            : currentPatch.consoleBusMode === 'multitrack_stems' && songStemsRef.current.length > 0
             ? resolveStemConsoleTarget(songStemsRef.current[0], currentPatch).target
             : currentPatch.fohPair;
 
-        const resolvedFoh = resolveConsoleTarget(fohTestTarget, reqCh);
+        const resolvedFoh = resolveConsoleTarget(fohTestTarget, destCfg.activeChannels);
         if (resolvedFoh.isMono) {
           const monoSum = ctx.createGain();
-          monoSum.gain.value = 0.707;
+          monoSum.gain.value = 0.5;
           splitter.connect(monoSum, 0);
           splitter.connect(monoSum, 1);
           monoSum.connect(merger, 0, resolvedFoh.leftIdx);
@@ -836,59 +1139,86 @@ export default function StageSoundcheck() {
           splitter.connect(merger, 0, resolvedFoh.leftIdx);
           splitter.connect(merger, 1, resolvedFoh.rightIdx);
         }
+      } else if (isSplitActive) {
+        // Split L/R exacto a -18 dBFS en R (Canal 1 = Público); Canal 0 (Músicos) queda en 0.0 digital
+        try {
+          ctx.destination.channelInterpretation = 'discrete';
+          ctx.destination.channelCountMode = 'explicit';
+          ctx.destination.channelCount = Math.min(2, maxCh);
+        } catch {}
+        merger = ctx.createChannelMerger(2);
+        merger.channelInterpretation = 'discrete';
+        merger.connect(ctx.destination);
+
+        const splitMonoToRight = ctx.createGain();
+        splitMonoToRight.gain.value = 0.5;
+        leftPass.connect(splitMonoToRight);
+        fohRightPol.connect(splitMonoToRight);
+        splitMonoToRight.connect(merger, 0, 1);
+        extraCleanupNodes.push(splitMonoToRight);
       } else {
         try {
           ctx.destination.channelInterpretation = 'speakers';
           ctx.destination.channelCountMode = 'explicit';
           ctx.destination.channelCount = Math.min(2, maxCh);
         } catch {}
-        panner = ctx.createStereoPanner();
-        panner.pan.value = currentRouting === 'StereoSplit' ? 1 : 0;
-        stereoMerger.connect(panner);
-        panner.connect(ctx.destination);
+        stereoMerger.connect(ctx.destination);
       }
     } else {
       masterTestGain.connect(analyser);
       if (maxCh >= 4) {
         const reqCh = Math.min(maxCh, Math.max(4, channelIdx0 + 1));
+        const destCfg = configureDiscreteMultichannelDestination(ctx, reqCh);
+        if (destCfg.driverClamped) {
+          setDriverClampedNotice(
+            `Driver limitó la salida a ${destCfg.activeChannels}ch (solicitados ${destCfg.requestedChannels}ch).`
+          );
+        }
+        merger = ctx.createChannelMerger(destCfg.activeChannels);
+        merger.channelInterpretation = 'discrete';
+        merger.connect(ctx.destination);
+        analyser.connect(merger, 0, Math.min(channelIdx0, destCfg.activeChannels - 1));
+      } else {
         try {
           ctx.destination.channelInterpretation = 'discrete';
           ctx.destination.channelCountMode = 'explicit';
-          ctx.destination.channelCount = reqCh;
-        } catch {}
-        merger = ctx.createChannelMerger(reqCh);
-        merger.channelInterpretation = 'discrete';
-        merger.connect(ctx.destination);
-        analyser.connect(merger, 0, Math.min(channelIdx0, reqCh - 1));
-      } else {
-        try {
-          ctx.destination.channelInterpretation = 'speakers';
-          ctx.destination.channelCountMode = 'explicit';
           ctx.destination.channelCount = Math.min(2, maxCh);
         } catch {}
-        panner = ctx.createStereoPanner();
-        panner.pan.value = channelIdx0 % 2 === 0 ? -1 : 1;
-        analyser.connect(panner);
-        panner.connect(ctx.destination);
+        merger = ctx.createChannelMerger(2);
+        merger.channelInterpretation = 'discrete';
+        merger.connect(ctx.destination);
+        analyser.connect(merger, 0, channelIdx0 % 2 === 0 ? 0 : 1);
       }
     }
 
-    const genHandle = startTestSignalGenerator(ctx, masterTestGain, chosenSignal, {
-      channelNumber: channelIdx0 + 1,
-      includeChannelIdPips: opts?.includeChannelIdPips,
-      isActive: () => Boolean(testCtxRef.current && testCtxRef.current.state === 'running'),
-    });
-    activeGeneratorRef.current = genHandle;
+    if (mode !== 'cue_isolation') {
+      const genHandle = startTestSignalGenerator(ctx, masterTestGain, chosenSignal, {
+        channelNumber: channelIdx0 + 1,
+        includeChannelIdPips: opts?.includeChannelIdPips,
+        isActive: () => Boolean(testCtxRef.current && testCtxRef.current.state === 'running'),
+      });
+      activeGeneratorRef.current = genHandle;
+    }
 
     startRealMeterLoop(analyser, targetKey, leftAnalyser, rightAnalyser);
 
+    if (!opts?.preserveWalkTest) {
+      lastActiveTestSpecRef.current = {
+        targetKey,
+        mode,
+        channelIdx0,
+        stemGroupTarget: opts?.stemGroupTarget,
+      };
+    } else {
+      lastActiveTestSpecRef.current = null;
+    }
+
     testStopCleanupRef.current = () => {
-      try { genHandle.stop(); } catch {}
+      try { activeGeneratorRef.current?.stop(); } catch {}
       try { masterTestGain.disconnect(); } catch {}
       try { analyser.disconnect(); } catch {}
       try { fohRightPol?.disconnect(); } catch {}
       try { merger?.disconnect(); } catch {}
-      try { panner?.disconnect(); } catch {}
       if (fohDspNodes) {
         try {
           fohDspNodes.hpf.disconnect();
@@ -905,6 +1235,57 @@ export default function StageSoundcheck() {
     return true;
   };
 
+  const autoBindBestMultichannelDeviceIfNeeded = (): string | null => {
+    const report = probeReportRef.current;
+    if (!report) return null;
+    const curDev =
+      findMatchingOutputDevice(report.devices, patchRef.current.sinkId, patchRef.current.sinkLabel) ||
+      report.devices.find((d) => d.isDefault);
+    if (curDev && curDev.maxChannels >= 4) return curDev.label;
+
+    const bestMc = report.devices
+      .filter(
+        (d) =>
+          d.maxChannels >= 4 &&
+          !isDeviceBluetoothSuspect(d.label, d.latencyMs, patchRef.current.trustedWiredDeviceLabels)
+      )
+      .sort((a, b) => b.maxChannels - a.maxChannels)[0];
+    if (!bestMc) return null;
+
+    commitPatch((prev) => ({
+      ...prev,
+      sinkId: bestMc.deviceId === 'default' ? '' : bestMc.deviceId,
+      sinkLabel: bestMc.label,
+    }));
+    setSinkStatus('ok');
+    return bestMc.label;
+  };
+
+  // Hot-swap automático si el usuario cambia señal o ruta activa mientras prueba sonido
+  useEffect(() => {
+    const spec = lastActiveTestSpecRef.current;
+    if (!activeTestTarget || !spec || isWalkTestActive) return;
+    const resolvedStemTarget =
+      spec.mode === 'stem_group'
+        ? (() => {
+            const grpId = spec.targetKey.replace('stem-grp-', '');
+            return patch.stemGroupTargets[grpId as keyof typeof patch.stemGroupTargets];
+          })()
+        : spec.stemGroupTarget;
+    void playDiscreteTestSignal(spec.targetKey, spec.mode, spec.channelIdx0, {
+      forceRestart: true,
+      stemGroupTarget: resolvedStemTarget,
+    });
+  }, [
+    signalType,
+    routingMode,
+    patch.sinkId,
+    patch.fohPair,
+    patch.cueRouting,
+    patch.consoleBusMode,
+    patch.applyEqToStems,
+  ]);
+
   /**
    * Walk-Test Secuencial Automático (CH 1..N) con pips identificadores dentro del canal discreto
    */
@@ -915,7 +1296,7 @@ export default function StageSoundcheck() {
       return;
     }
 
-    const totalCh = Math.max(2, Math.min(16, detectedMaxChannels));
+    const totalCh = Math.max(2, Math.min(32, detectedMaxChannels));
     setIsWalkTestActive(true);
     let stepIdx = 0;
 
@@ -943,12 +1324,13 @@ export default function StageSoundcheck() {
     await advanceWalkStep();
   };
 
-  // Asistente de 4 Escenarios Universales (adaptado a 4ch, 6ch u 8+ ch)
+  // Asistente de 4 Escenarios Universales (auto-enlaza interfaz USB multicanal + adaptado hasta 32ch)
   const applyScenarioWizard = (
     scenario: 'multichannel_bus' | 'multichannel_stems' | 'cable_y' | 'inear_rehearsal'
   ) => {
     stopTestSignal();
     if (scenario === 'multichannel_bus') {
+      const boundLabel = autoBindBestMultichannelDeviceIfNeeded();
       commitRoutingMode('MultiChannel');
       commitPatch((prev) => ({
         ...prev,
@@ -956,11 +1338,19 @@ export default function StageSoundcheck() {
         fohPair: '1-2',
         cueRouting: '3-4',
       }));
-      showToast('Configurado: Consola Multicanal (1–2 FOH Estéreo + 3–4 CUE)');
+      showToast(
+        boundLabel
+          ? `Consola USB vinculada (${boundLabel}): 1–2 FOH + 3–4 CUE`
+          : 'Configurado: Consola Multicanal (1–2 FOH Estéreo + 3–4 CUE)'
+      );
     } else if (scenario === 'multichannel_stems') {
+      const boundLabel = autoBindBestMultichannelDeviceIfNeeded();
+      const targetMaxCh =
+        probeReportRef.current?.devices.find((d) => d.label === boundLabel)?.maxChannels ||
+        detectedMaxChannels;
       commitRoutingMode('MultiChannel');
-      const is8Plus = detectedMaxChannels >= 8;
-      const is6Ch = detectedMaxChannels >= 6 && detectedMaxChannels < 8;
+      const is8Plus = targetMaxCh >= 8;
+      const is6Ch = targetMaxCh >= 6 && targetMaxCh < 8;
 
       commitPatch((prev) => ({
         ...prev,
@@ -991,11 +1381,13 @@ export default function StageSoundcheck() {
             },
       }));
       showToast(
-        is8Plus
-          ? 'Configurado: Stems Separados (Ch 1–6) + Click/Guía (Ch 7–8)'
-          : is6Ch
-          ? 'Configurado: Stems en Ch 1–4 + Click/Guía en Ch 5–6'
-          : 'Configurado: Stems en Ch 1–2 + Click/Guía en Ch 3–4'
+        `${boundLabel ? `(${boundLabel}) ` : ''}${
+          is8Plus
+            ? 'Stems Separados (Ch 1–6) + Click/Guía (Ch 7–8)'
+            : is6Ch
+            ? 'Stems en Ch 1–4 + Click/Guía en Ch 5–6'
+            : 'Stems en Ch 1–2 + Click/Guía en Ch 3–4'
+        }`
       );
     } else if (scenario === 'cable_y') {
       commitRoutingMode('StereoSplit');
@@ -1011,7 +1403,7 @@ export default function StageSoundcheck() {
     routingMode,
     patch,
     detectedMaxChannels,
-    songStems,
+    hasLoadedSongStems && selectedSongId ? songStems : undefined,
     {
       activeDeviceLabel: activeDevice?.label,
       activeDeviceLatencyMs: activeDevice?.latencyMs,
@@ -1034,7 +1426,7 @@ export default function StageSoundcheck() {
     routingMode
   );
 
-  // Perfiles de Lugar (Local + Export / Import JSON portable)
+  // Perfiles de Lugar (Incluye EQ 18B completo + Export / Import JSON portable)
   const handleSaveVenueProfile = () => {
     const cleanName = newProfileName.trim() || `${activeDevice?.label || 'Escenario'} (${routingMode})`;
     const nextProfile: VenueRigProfile = {
@@ -1045,13 +1437,14 @@ export default function StageSoundcheck() {
       routingMode,
       patch,
       eqPresetId: activeEqProfile.presetId,
+      eqProfile: activeEqProfile,
       updatedAt: new Date().toISOString(),
     };
     const nextList = [nextProfile, ...venueProfiles.filter((p) => p.name !== cleanName)].slice(0, 12);
     setVenueProfiles(nextList);
     saveVenueProfiles(nextList);
     setNewProfileName('');
-    showToast(`Perfil "${cleanName}" guardado`);
+    showToast(`Perfil "${cleanName}" guardado (con curva EQ 18B completa)`);
   };
 
   const handleApplyVenueProfile = (prof: VenueRigProfile) => {
@@ -1060,21 +1453,65 @@ export default function StageSoundcheck() {
       matchedRigSuggestion?.profile.id === prof.id ? matchedRigSuggestion.device : null;
     const matchedDev =
       suggestionMatch ||
-      probeReport?.devices.find(
-        (d) => d.label && prof.deviceLabel && d.label.toLowerCase() === prof.deviceLabel.toLowerCase()
-      );
+      findMatchingOutputDevice(probeReport?.devices || [], prof.sinkId, prof.deviceLabel);
     commitRoutingMode(prof.routingMode);
     commitPatch(() =>
       normalizeMultiChannelPatch({
         ...prof.patch,
-        sinkId: matchedDev ? matchedDev.deviceId : prof.sinkId,
+        sinkId: matchedDev
+          ? matchedDev.deviceId === 'default'
+            ? ''
+            : matchedDev.deviceId
+          : prof.sinkId,
         sinkLabel: matchedDev ? matchedDev.label : prof.deviceLabel,
       })
     );
-    if (prof.eqPresetId) {
+    if (prof.eqProfile) {
+      commitEqProfile(() => prof.eqProfile!);
+    } else if (prof.eqPresetId) {
       commitEqPreset(prof.eqPresetId);
     }
     showToast(`Perfil "${prof.name}" cargado en Live Concert`);
+  };
+
+  const handleCopyStageInputSheet = async () => {
+    const lines: string[] = [
+      `TANDU LIVE — HOJA DE PARCHEO FOH / SOUNDCHECK`,
+      `Fecha: ${new Date().toLocaleString()}`,
+      `Interfaz Activa: ${activeDevice?.label || 'Predeterminado'} (${detectedMaxChannels} Ch @ ${((activeDevice?.sampleRate || 48000) / 1000).toFixed(1)} kHz)`,
+      `Modo: ${
+        routingMode === 'MultiChannel'
+          ? patch.consoleBusMode === 'multitrack_stems'
+            ? 'Multitrack Stems Discreto'
+            : 'Multicanal Bus FOH + CUE'
+          : routingMode === 'StereoSplit'
+          ? 'Split L/R (Cable Y)'
+          : 'In-Ear Estéreo'
+      }`,
+      `EQ 18B: ${activeEqProfile.enabled ? activeEqProfile.presetId.toUpperCase() : 'BYPASS'} | HPF ${activeEqProfile.hpfFreq || 'OFF'}Hz | Safety Limiter ${activeEqProfile.limiterEnabled ? 'ON' : 'OFF'} | Polaridad R: ${patch.fohPolarityInvertR ? '-Φ INV' : '+Φ'}`,
+      `--- ASIGNACIÓN DE CANALES DE CONSOLA ---`,
+    ];
+
+    const visibleChannels = Math.max(2, Math.min(32, detectedMaxChannels));
+    for (let i = 0; i < visibleChannels; i++) {
+      const roles = channelAssignments[i]?.roles || [];
+      if (roles.length === 0) {
+        lines.push(`CH ${String(i + 1).padStart(2, '0')}: [Libre]`);
+      } else {
+        const hasCue = roles.some((r) => r.kind === 'cue');
+        const names = roles.map((r) => r.label).join(' + ');
+        const tag = hasCue ? '  <-- [SOLO MONITORES / NO PA!]' : '';
+        lines.push(`CH ${String(i + 1).padStart(2, '0')}: ${names}${tag}`);
+      }
+    }
+
+    const text = lines.join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('Hoja de Canales FOH copiada al portapapeles');
+    } catch {
+      showToast('No se pudo acceder al portapapeles del sistema');
+    }
   };
 
   const handleDeleteVenueProfile = (id: string) => {
@@ -1118,6 +1555,10 @@ export default function StageSoundcheck() {
     }
   };
 
+  const pairOptions = getConsolePairOptionsForHardware(detectedMaxChannels);
+  const allTargetOptions = getAllConsoleTargetOptionsForHardware(detectedMaxChannels);
+  const cueOptions = getCueRoutingOptionsForHardware(detectedMaxChannels);
+
   const fohTestDestinationLabel =
     routingMode === 'MultiChannel' && detectedMaxChannels >= 4
       ? patch.consoleBusMode === 'multitrack_stems' && songStems.length > 0
@@ -1128,7 +1569,7 @@ export default function StageSoundcheck() {
       : 'L/R';
 
   return (
-    <div className="h-screen bg-[#f8fafc] text-zinc-900 flex flex-col font-sans overflow-hidden select-none">
+    <div className="h-full min-h-0 bg-[#f8fafc] text-zinc-900 flex flex-col font-sans overflow-hidden select-none">
       {/* HEADER */}
       <header className="h-[78px] px-6 bg-white border-b border-zinc-200 flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-3.5">
@@ -1366,7 +1807,7 @@ export default function StageSoundcheck() {
                 <div className="flex items-center justify-between">
                   <Layers size={18} className="text-[#e11d48]" />
                   <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-white border border-zinc-200 font-bold">
-                    6–16 CH
+                    6–32 CH
                   </span>
                 </div>
                 <div>
@@ -1479,23 +1920,71 @@ export default function StageSoundcheck() {
               ) : (
                 <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
               )}
-              <div>
-                {probeReport.rigTier === 'multichannel_pro' ? (
-                  <span>
-                    <strong>Hardware Multicanal Detectado ({probeReport.bestMaxChannels} Canales):</strong> Tu dispositivo permite enviar pistas discretas directamente hacia la consola sin adaptadores.
-                  </span>
-                ) : probeReport.rigTier === 'wdm_multi_pairs' ? (
-                  <span>
-                    <strong>Windows WDM dividido en pares estéreo ({probeReport.wdmPairGroups.join(', ')}):</strong> Windows dividió esta interfaz en varios puertos de 2 canales. Para concierto desde navegador usa <strong>Split L/R (Cable Y)</strong> o habilita modo 5.1/7.1 en el Panel de Sonido de Windows para desbloquear canales discretos en un solo dispositivo.
-                  </span>
-                ) : (
-                  <span>
-                    <strong>Dispositivo Estéreo Universal (2 Canales):</strong> Se detectaron 2 salidas físicas (`L` y `R`). Para concierto usa <strong>Split L/R (Cable Y)</strong> (Izquierda = Músicos, Derecha = Público); para practicar usa <strong>In-Ear Estéreo</strong>.
-                  </span>
+              <div className="flex-1 flex items-center justify-between gap-3 flex-wrap">
+                <div>
+                  {probeReport.rigTier === 'multichannel_pro' ? (
+                    <span>
+                      <strong>Hardware Multicanal Detectado ({probeReport.bestMaxChannels} Canales):</strong> Tu dispositivo permite enviar pistas discretas directamente hacia la consola sin adaptadores.
+                    </span>
+                  ) : probeReport.rigTier === 'wdm_multi_pairs' ? (
+                    <span>
+                      <strong>Windows WDM dividido en pares estéreo ({probeReport.wdmPairGroups.join(', ')}):</strong> Windows dividió esta interfaz en varios puertos de 2 canales. Para concierto desde navegador usa <strong>Split L/R (Cable Y)</strong> o habilita modo 5.1/7.1 / Multicanal en el Panel de Sonido de Windows para desbloquear canales discretos.
+                    </span>
+                  ) : (
+                    <span>
+                      <strong>Dispositivo Estéreo Universal (2 Canales):</strong> Se detectaron 2 salidas físicas (`L` y `R`). Para concierto usa <strong>Split L/R (Cable Y)</strong> (Izquierda = Músicos, Derecha = Público); para practicar usa <strong>In-Ear Estéreo</strong>.
+                    </span>
+                  )}
+                </div>
+
+                {detectedMaxChannels < 4 && bestAvailableMultichannelDevice && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopTestSignal();
+                      commitRoutingMode('MultiChannel');
+                      commitPatch((prev) => ({
+                        ...prev,
+                        sinkId:
+                          bestAvailableMultichannelDevice.deviceId === 'default'
+                            ? ''
+                            : bestAvailableMultichannelDevice.deviceId,
+                        sinkLabel: bestAvailableMultichannelDevice.label,
+                      }));
+                      setSinkStatus('ok');
+                      showToast(
+                        `Consola ${bestAvailableMultichannelDevice.label} (${bestAvailableMultichannelDevice.maxChannels}ch) activada`
+                      );
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold shrink-0 cursor-pointer shadow-2xs"
+                  >
+                    Usar Consola {bestAvailableMultichannelDevice.maxChannels}ch ({bestAvailableMultichannelDevice.label})
+                  </button>
                 )}
               </div>
             </div>
           )}
+
+          {/* Diagnóstico específico cuando una consola USB profesional fue limitada a 2ch por el driver OS */}
+          {probeReport?.consoleStereoClampedSuspects &&
+            probeReport.consoleStereoClampedSuspects.length > 0 && (
+              <div className="px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs flex items-start gap-2.5">
+                <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Consola Profesional limitada a 2 Canales por el Sistema Operativo ({probeReport.consoleStereoClampedSuspects.join(', ')}):</strong>{' '}
+                  El driver actual solo expone salida estéreo (1–2). En <strong>Windows</strong> abre <em>Panel de Control de Sonido → Configurar altavoces → Modo Multicanal / 7.1</em> (o usa salidas WDM en Split L/R); en <strong>macOS</strong> abre <em>Configuración Audio MIDI → Configurar altavoces → Multicanal</em> para habilitar todos los canales hacia consola.
+                </span>
+              </div>
+            )}
+
+          {probeReport?.labelsHidden &&
+            (probeReport.unlockStatus === 'denied' || probeReport.unlockStatus === 'no_input_device') && (
+              <div className="px-3.5 py-2 rounded-xl bg-zinc-100 border border-zinc-300 text-zinc-700 text-[11px]">
+                {probeReport.unlockStatus === 'denied'
+                  ? 'Permiso de audio denegado en el navegador: haz clic en el ícono de candado/permisos en la barra de direcciones para ver los nombres reales de tus interfaces USB.'
+                  : 'No se detectó entrada/micrófono de audio para el desbloqueo WebAudio: las interfaces siguen funcionando seleccionando por orden o desde Predeterminado del Sistema.'}
+              </div>
+            )}
 
           {/* Lista de dispositivos detectados */}
           <div className="grid grid-cols-3 gap-3">
@@ -1591,6 +2080,7 @@ export default function StageSoundcheck() {
                   [
                     { id: 'tone', label: 'Tono' },
                     { id: 'cal_minus18', label: '-18 dBFS (0 VU)' },
+                    { id: 'sub_55', label: 'Sub 55Hz' },
                     { id: 'click', label: 'Click' },
                     { id: 'pink', label: 'Ruido Rosa' },
                     { id: 'sweep', label: 'Barrido Sala' },
@@ -1599,10 +2089,7 @@ export default function StageSoundcheck() {
                   <button
                     key={s.id}
                     type="button"
-                    onClick={() => {
-                      setSignalType(s.id);
-                      if (activeTestTarget) stopTestSignal();
-                    }}
+                    onClick={() => setSignalType(s.id)}
                     className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
                       signalType === s.id
                         ? 'bg-zinc-900 text-white shadow-2xs'
@@ -1647,22 +2134,28 @@ export default function StageSoundcheck() {
                 <span>{isWalkTestActive ? 'Detener Walk-Test' : `Walk-Test CH 1→${detectedMaxChannels}`}</span>
               </button>
 
-              {/* Invertir Fase R (Check Polaridad Estéreo) */}
+              {/* Polaridad R del Show unificada */}
               <button
                 type="button"
-                onClick={() => setPolarityInvertR((v) => !v)}
-                className={`px-2.5 py-2 rounded-xl text-[10px] font-extrabold uppercase tracking-wider border cursor-pointer transition-all ${
-                  polarityInvertR
+                disabled={routingMode === 'StereoSplit' || isFallbackSplitActive}
+                onClick={() =>
+                  commitPatch((prev) => ({
+                    ...prev,
+                    fohPolarityInvertR: !prev.fohPolarityInvertR,
+                  }))
+                }
+                className={`px-2.5 py-2 rounded-xl text-[10px] font-extrabold uppercase tracking-wider border cursor-pointer transition-all disabled:opacity-45 disabled:cursor-not-allowed ${
+                  patch.fohPolarityInvertR
                     ? 'bg-violet-600 text-white border-violet-700 shadow-xs'
                     : 'bg-zinc-50 text-zinc-700 border-zinc-200 hover:bg-zinc-100'
                 }`}
                 title={
                   routingMode === 'StereoSplit' || isFallbackSplitActive
-                    ? 'En Split L/R (suma L+R a R), invertir R cancela la señal a -∞ dBFS como prueba de mono-compatibilidad'
-                    : 'Invierte la polaridad del canal Derecho (R) durante Probar Bus FOH'
+                    ? 'Deshabilitado en Split L/R (suma L+R a mono R); disponible en Multicanal / In-Ear'
+                    : 'Invierte en tiempo real y guarda la polaridad del canal Derecho (R) para Soundcheck y Live Concert'
                 }
               >
-                Fase R (Test): {polarityInvertR ? '-Φ' : '+Φ'}
+                Fase R (Show): {patch.fohPolarityInvertR ? '-Φ INV' : '+Φ'}
               </button>
 
               {/* Probar Bus FOH (con EQ 18 Bandas) */}
@@ -1693,7 +2186,7 @@ export default function StageSoundcheck() {
                     ? 'bg-amber-500 text-white border-amber-600 shadow-sm'
                     : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
                 }`}
-                title="Envía Click exclusivamente a los canales de MÚSICOS para verificar que no se filtra al Público"
+                title="Envía Click (L) y referencia Guía (R) con tu Tono CUE y Balance hacia los canales de MÚSICOS para verificar cero fuga al PA"
               >
                 <Headphones size={13} />
                 <span>{activeTestTarget === 'cue-isolation' ? 'Detener CUE' : 'Prueba Anti-Fuga (Solo CUE)'}</span>
@@ -1712,33 +2205,35 @@ export default function StageSoundcheck() {
             </div>
           </div>
 
-          {/* Aviso explicativo si Fase R invertida está probándose en modo Split */}
-          {polarityInvertR &&
-            (routingMode === 'StereoSplit' || isFallbackSplitActive) &&
-            activeTestTarget === 'foh-dsp' && (
-              <div className="px-3.5 py-2 rounded-xl bg-violet-50 border border-violet-300 text-violet-900 text-xs">
-                <strong>Nota de Prueba de Fase en Split L/R:</strong> Al sumar `L` (+Φ) y `R` (-Φ) hacia una salida mono derecha, la señal se anula intencionalmente (`-∞ dBFS`). Usa `+Φ` normal para auditar nivel en Cable Y.
-              </div>
-            )}
+          {driverClampedNotice && activeTestTarget && (
+            <div className="px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs">
+              <strong>Ajuste del Driver Multicanal:</strong> {driverClampedNotice}
+            </div>
+          )}
 
-          {/* Consola de Instrumentación Zero-Re-Render: Peak Hold, Clip Latch, Correlación Fase & RTA */}
+          {/* Consola de Instrumentación Zero-Re-Render: Peak Hold, RMS, Clip Latch, Correlación Fase & RTA */}
           {activeTestTarget && (
             <div className="p-3.5 rounded-xl bg-zinc-950 text-white grid grid-cols-12 gap-4 items-center">
               <div className="col-span-5 space-y-2">
                 <div className="flex items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-[#e11d48] animate-ping" />
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-2.5 h-2.5 rounded-full bg-[#e11d48] animate-ping shrink-0" />
                     <span className="font-bold uppercase tracking-wider truncate">
                       {activeTestTarget === 'foh-dsp'
                         ? `Bus FOH + EQ 18B (${fohTestDestinationLabel})`
                         : activeTestTarget === 'cue-isolation'
-                        ? 'Solo Músicos (CUE Anti-Fuga)'
+                        ? 'Solo Músicos (CUE Estéreo)'
+                        : activeTestTarget.startsWith('stem-grp-')
+                        ? `Grupo Stems: ${activeTestTarget.replace('stem-grp-', '')}`
                         : activeTestTarget.toUpperCase()}
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <span ref={dbReadoutRef} className="font-mono font-bold tabular-nums text-emerald-400">
                       -∞ dBFS
+                    </span>
+                    <span ref={rmsReadoutRef} className="font-mono text-[10px] tabular-nums text-zinc-400">
+                      RMS -∞
                     </span>
                     <button
                       ref={clipBadgeRef}
@@ -1835,8 +2330,8 @@ export default function StageSoundcheck() {
             }}
           />
 
-          {/* Grid de Canales Físicos CH 1..N */}
-          <div className="grid grid-cols-4 md:grid-cols-8 gap-2.5">
+          {/* Grid de Canales Físicos CH 1..N (hasta 32ch) */}
+          <div className="grid grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
             {channelAssignments.map((info, idx) => {
               const chNum = idx + 1;
               const isAvailable = chNum <= detectedMaxChannels;
@@ -1944,7 +2439,14 @@ export default function StageSoundcheck() {
                   value={routingMode}
                   onChange={(e) => {
                     stopTestSignal();
-                    commitRoutingMode(e.target.value as RoutingMode);
+                    const nextMode = e.target.value as RoutingMode;
+                    if (nextMode === 'MultiChannel') {
+                      const boundLabel = autoBindBestMultichannelDeviceIfNeeded();
+                      if (boundLabel) {
+                        showToast(`Consola multicanal conectada: ${boundLabel}`);
+                      }
+                    }
+                    commitRoutingMode(nextMode);
                   }}
                   className="bg-zinc-50 border border-zinc-300 rounded-xl px-3 py-1.5 text-xs font-bold text-zinc-900 outline-none"
                 >
@@ -1954,23 +2456,64 @@ export default function StageSoundcheck() {
                 </select>
 
                 {routingMode === 'MultiChannel' && (
-                  <select
-                    value={patch.cueRouting}
-                    onChange={(e) =>
-                      commitPatch((prev) => ({
-                        ...prev,
-                        cueRouting: e.target.value as MultiChannelPatchConfig['cueRouting'],
-                      }))
-                    }
-                    className="bg-amber-50 border border-amber-300 rounded-xl px-3 py-1.5 text-xs font-bold text-amber-900 outline-none"
-                    title="Canales de salida para Click + Voz Guía (Músicos)"
-                  >
-                    {CUE_ROUTING_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        CUE: {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                  <>
+                    <div className="flex bg-zinc-100 border border-zinc-300 rounded-xl p-0.5 gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          commitPatch((prev) => ({
+                            ...prev,
+                            consoleBusMode: 'stereo_bus',
+                          }))
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold transition-all cursor-pointer ${
+                          patch.consoleBusMode === 'stereo_bus'
+                            ? 'bg-zinc-900 text-white'
+                            : 'text-zinc-600 hover:text-black'
+                        }`}
+                        title="Cambia entre Bus FOH Estéreo y Stems Separados sin sobrescribir tus canales personalizados"
+                      >
+                        Bus FOH + CUE
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          commitPatch((prev) => ({
+                            ...prev,
+                            consoleBusMode: 'multitrack_stems',
+                          }))
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold transition-all cursor-pointer flex items-center gap-1 ${
+                          patch.consoleBusMode === 'multitrack_stems'
+                            ? 'bg-[#e11d48] text-white'
+                            : 'text-zinc-600 hover:text-black'
+                        }`}
+                        title="Envía cada grupo o instrumento separado a su canal físico sin borrar tu parcheo previo"
+                      >
+                        <Layers size={11} />
+                        <span>Stems Separados</span>
+                      </button>
+                    </div>
+
+                    <select
+                      value={patch.cueRouting}
+                      onChange={(e) =>
+                        commitPatch((prev) => ({
+                          ...prev,
+                          cueRouting: e.target.value as MultiChannelPatchConfig['cueRouting'],
+                        }))
+                      }
+                      className="bg-amber-50 border border-amber-300 rounded-xl px-3 py-1.5 text-xs font-bold text-amber-900 outline-none"
+                      title="Canales de salida para Click + Voz Guía (Músicos)"
+                    >
+                      {cueOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          CUE: {opt.label}
+                          {opt.minChannels > detectedMaxChannels ? ` (>${detectedMaxChannels}ch)` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </>
                 )}
 
                 <select
@@ -1982,6 +2525,16 @@ export default function StageSoundcheck() {
                   <option value="global">EQ: Global Show</option>
                   <option value="per_song">EQ: Por Canción</option>
                 </select>
+
+                <button
+                  type="button"
+                  onClick={handleCopyStageInputSheet}
+                  className="px-2.5 py-1.5 rounded-xl bg-zinc-50 hover:bg-zinc-100 text-zinc-800 border border-zinc-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                  title="Copia la hoja completa de canales FOH / CUE para el ingeniero de sala"
+                >
+                  <ClipboardCopy size={13} />
+                  <span>Hoja FOH</span>
+                </button>
               </div>
             </div>
 
@@ -2006,9 +2559,10 @@ export default function StageSoundcheck() {
                     }
                     className="bg-white border border-zinc-300 rounded-xl px-3 py-2 text-xs font-bold text-zinc-900 outline-none"
                   >
-                    {CONSOLE_PAIR_OPTIONS.map((opt) => (
+                    {pairOptions.map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         FOH Público: {opt.label}
+                        {opt.minChannels > detectedMaxChannels ? ` (>${detectedMaxChannels}ch)` : ''}
                       </option>
                     ))}
                   </select>
@@ -2055,35 +2609,63 @@ export default function StageSoundcheck() {
                   </div>
 
                   <div className="grid grid-cols-5 gap-2">
-                    {STEM_BUS_GROUPS.map((grp) => (
-                      <div
-                        key={grp.id}
-                        className="p-2.5 rounded-xl bg-zinc-50 border border-zinc-200 flex flex-col justify-between gap-1.5"
-                      >
-                        <span className={`text-[9.5px] font-extrabold px-1.5 py-0.5 rounded border truncate ${grp.colorClass}`}>
-                          {grp.label}
-                        </span>
-                        <select
-                          value={patch.stemGroupTargets[grp.id]}
-                          onChange={(e) =>
-                            commitPatch((prev) => ({
-                              ...prev,
-                              stemGroupTargets: {
-                                ...prev.stemGroupTargets,
-                                [grp.id]: e.target.value as ConsoleTargetAssignment,
-                              },
-                            }))
-                          }
-                          className="w-full bg-white border border-zinc-300 rounded-lg px-2 py-1 text-[10.5px] font-mono font-bold text-zinc-900 outline-none"
+                    {STEM_BUS_GROUPS.map((grp) => {
+                      const grpTarget = patch.stemGroupTargets[grp.id];
+                      const grpTestKey = `stem-grp-${grp.id}`;
+                      const isTestingGrp = activeTestTarget === grpTestKey;
+                      return (
+                        <div
+                          key={grp.id}
+                          className={`p-2.5 rounded-xl border flex flex-col justify-between gap-1.5 transition-all ${
+                            isTestingGrp
+                              ? 'bg-rose-50 border-[#e11d48] ring-1 ring-[#e11d48]/30'
+                              : 'bg-zinc-50 border-zinc-200'
+                          }`}
                         >
-                          {ALL_CONSOLE_TARGET_OPTIONS.map((opt) => (
-                            <option key={opt.value} value={opt.value}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    ))}
+                          <div className="flex items-center justify-between gap-1">
+                            <span className={`text-[9.5px] font-extrabold px-1.5 py-0.5 rounded border truncate ${grp.colorClass}`}>
+                              {grp.label}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                playDiscreteTestSignal(grpTestKey, 'stem_group', 0, {
+                                  stemGroupTarget: grpTarget,
+                                })
+                              }
+                              className={`p-1 rounded-md text-[9px] font-bold cursor-pointer shrink-0 ${
+                                isTestingGrp
+                                  ? 'bg-[#e11d48] text-white'
+                                  : 'bg-white border border-zinc-300 text-zinc-700 hover:bg-zinc-900 hover:text-white'
+                              }`}
+                              title={`Enviar señal de prueba al grupo ${grp.label} → ${grpTarget}`}
+                            >
+                              {isTestingGrp ? <Square size={9} fill="currentColor" /> : <Play size={9} fill="currentColor" />}
+                            </button>
+                          </div>
+                          <select
+                            value={grpTarget}
+                            onChange={(e) =>
+                              commitPatch((prev) => ({
+                                ...prev,
+                                stemGroupTargets: {
+                                  ...prev.stemGroupTargets,
+                                  [grp.id]: e.target.value as ConsoleTargetAssignment,
+                                },
+                              }))
+                            }
+                            className="w-full bg-white border border-zinc-300 rounded-lg px-2 py-1 text-[10.5px] font-mono font-bold text-zinc-900 outline-none"
+                          >
+                            {allTargetOptions.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                                {opt.minChannels > detectedMaxChannels ? ` (>${detectedMaxChannels}ch)` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      );
+                    })}
                   </div>
 
                   {/* Reglas globales por rol de instrumento (aplica a todo el setlist sin depender de UUIDs) */}
@@ -2135,7 +2717,7 @@ export default function StageSoundcheck() {
                                 className="bg-zinc-50 border border-zinc-300 rounded-lg px-1.5 py-1 text-[10px] font-mono font-bold text-zinc-900 outline-none max-w-[125px]"
                               >
                                 <option value="">Grupo ({patch.stemGroupTargets[rule.group]})</option>
-                                {ALL_CONSOLE_TARGET_OPTIONS.map((opt) => (
+                                {allTargetOptions.map((opt) => (
                                   <option key={opt.value} value={opt.value}>
                                     {opt.label}
                                   </option>
@@ -2208,7 +2790,7 @@ export default function StageSoundcheck() {
                                 <option value="">
                                   {inherited.source === 'role_rule' ? 'Regla' : 'Grupo'} ({inherited.target})
                                 </option>
-                                {ALL_CONSOLE_TARGET_OPTIONS.map((opt) => (
+                                {allTargetOptions.map((opt) => (
                                   <option key={opt.value} value={opt.value}>
                                     {opt.label}
                                   </option>
@@ -2229,6 +2811,74 @@ export default function StageSoundcheck() {
                   : 'Modo In-Ear Estéreo activo: Tanto la música FOH como el Click/Guía salen centrados en tus audífonos L/R (ideal para ensayos).'}
               </div>
             )}
+
+            {/* Barra Rápida de EQ 18 Bandas & Tono CUE + Acceso completo al Rack DSP */}
+            <div className="p-3 rounded-xl bg-zinc-50 border border-zinc-200 flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-zinc-700 flex items-center gap-1">
+                  <Sliders size={12} className="text-[#e11d48]" /> EQ 18B:
+                </span>
+                <select
+                  value={activeEqProfile.presetId}
+                  onChange={(e) => commitEqPreset(e.target.value)}
+                  className="bg-white border border-zinc-300 rounded-lg px-2 py-1 text-[11px] font-bold text-zinc-900 outline-none"
+                >
+                  {STAGE_EQ_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                  {activeEqProfile.presetId === 'custom' && (
+                    <option value="custom">Personalizado (Custom)</option>
+                  )}
+                </select>
+
+                <div className="flex items-center bg-white border border-zinc-300 rounded-lg p-0.5 gap-0.5">
+                  {([0, 40, 80, 110] as HpfCutoffOption[]).map((hpf) => (
+                    <button
+                      key={hpf}
+                      type="button"
+                      onClick={() =>
+                        commitEqProfile((prev) => ({ ...prev, enabled: true, hpfFreq: hpf }))
+                      }
+                      className={`px-2 py-0.5 rounded text-[9.5px] font-mono font-bold cursor-pointer ${
+                        activeEqProfile.hpfFreq === hpf
+                          ? 'bg-zinc-900 text-white'
+                          : 'text-zinc-600 hover:text-black'
+                      }`}
+                      title="Filtro pasa-altos anti-retumbe"
+                    >
+                      {hpf === 0 ? 'HPF OFF' : `${hpf}Hz`}
+                    </button>
+                  ))}
+                </div>
+
+                <select
+                  value={activeEqProfile.cueTone}
+                  onChange={(e) =>
+                    commitEqProfile((prev) => ({
+                      ...prev,
+                      cueTone: e.target.value as CueToneMode,
+                    }))
+                  }
+                  className="bg-amber-50 border border-amber-300 rounded-lg px-2 py-1 text-[10.5px] font-bold text-amber-900 outline-none"
+                  title="Coloración acústica exclusiva del canal MÚSICOS (Click / Guía)"
+                >
+                  <option value="normal">Tono CUE: Original</option>
+                  <option value="warm_wood">Tono CUE: Click Suave</option>
+                  <option value="clear_voice">Tono CUE: Guía Cristalina</option>
+                </select>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setIsEqModalOpen(true)}
+                className="px-3 py-1.5 rounded-xl bg-zinc-950 hover:bg-black text-white text-[10.5px] font-extrabold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer"
+              >
+                <Sliders size={12} className="text-[#e11d48]" />
+                <span>Abrir Ecualizador 18 Bandas</span>
+              </button>
+            </div>
 
             {/* Barra de Calibración Live: Balance Click vs Guía, Polaridad Show & Offset Wi-Fi Sync */}
             <div className="grid grid-cols-3 gap-3 pt-2 border-t border-zinc-100">
@@ -2285,18 +2935,21 @@ export default function StageSoundcheck() {
                     Polaridad R en Show
                   </span>
                   <span className="text-[10px] text-zinc-500">
-                    Corrige cable XLR invertido en vivo
+                    {routingMode === 'StereoSplit' || isFallbackSplitActive
+                      ? 'Bloqueado en Split L/R (mono público)'
+                      : 'Corrige cable XLR invertido en vivo'}
                   </span>
                 </div>
                 <button
                   type="button"
+                  disabled={routingMode === 'StereoSplit' || isFallbackSplitActive}
                   onClick={() =>
                     commitPatch((prev) => ({
                       ...prev,
                       fohPolarityInvertR: !prev.fohPolarityInvertR,
                     }))
                   }
-                  className={`px-2.5 py-1.5 rounded-lg text-[10px] font-mono font-bold border cursor-pointer ${
+                  className={`px-2.5 py-1.5 rounded-lg text-[10px] font-mono font-bold border cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                     patch.fohPolarityInvertR
                       ? 'bg-violet-600 text-white border-violet-700'
                       : 'bg-white text-zinc-700 border-zinc-300'
@@ -2373,11 +3026,8 @@ export default function StageSoundcheck() {
                   </div>
                 ) : (
                   venueProfiles.map((prof) => {
-                    const deviceConnected = probeReport?.devices.some(
-                      (d) =>
-                        d.label &&
-                        prof.deviceLabel &&
-                        d.label.toLowerCase() === prof.deviceLabel.toLowerCase()
+                    const deviceConnected = Boolean(
+                      findMatchingOutputDevice(probeReport?.devices || [], prof.sinkId, prof.deviceLabel)
                     );
                     return (
                       <div
@@ -2423,6 +3073,53 @@ export default function StageSoundcheck() {
           </div>
         </div>
       </div>
+
+      {/* Rack Modal completo de EQ 18 Bandas & Parcheo en Soundcheck */}
+      <StageEqualizerConsole
+        isOpen={isEqModalOpen}
+        onClose={() => setIsEqModalOpen(false)}
+        profile={activeEqProfile}
+        onChangeProfile={commitEqProfile}
+        memoryScope={eqScope}
+        onChangeMemoryScope={commitEqScope}
+        currentSongTitle={songs.find((s) => s.id === selectedSongId)?.title}
+        routingMode={routingMode}
+        onChangeRoutingMode={(mode) => {
+          stopTestSignal();
+          commitRoutingMode(mode);
+        }}
+        multiChannelPatch={patch}
+        onChangeMultiChannelPatch={commitPatch}
+        hardwareMaxChannels={detectedMaxChannels}
+        audioOutputs={(probeReport?.devices || [])
+          .filter((d) => Boolean(d.deviceId) && d.deviceId !== 'default')
+          .map(
+            (d) =>
+              ({
+                deviceId: d.deviceId,
+                label: d.label,
+                kind: 'audiooutput',
+                groupId: d.groupId,
+                toJSON: () => d,
+              } as MediaDeviceInfo)
+          )}
+        fohAnalyser={
+          activeTestTarget === 'foh-dsp' || activeTestTarget?.startsWith('stem-grp-')
+            ? testAnalyserRef.current
+            : null
+        }
+        cueAnalyser={activeTestTarget === 'cue-isolation' ? testAnalyserRef.current : null}
+        sinkSwitchError={effectiveSinkStatus === 'rejected'}
+        loadedStems={songStems.map(
+          (s): LoadedStemSummary => ({
+            id: s.id,
+            name: s.name,
+            group: s.group,
+            volume: 1,
+          })
+        )}
+        isLoadingStems={isLoadingStems}
+      />
     </div>
   );
 }

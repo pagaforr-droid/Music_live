@@ -118,6 +118,8 @@ import {
   createStageSafetySoftClipCurve,
   createStageBusDspNodes,
   applyProfileToStageBusDspNodes,
+  configureDiscreteMultichannelDestination,
+  findMatchingOutputDevice,
   resolveConsoleTarget,
   resolvePairIndices,
   resolveCueIndices,
@@ -784,7 +786,7 @@ function LiveConcertConsole() {
       fohShaperRef.current = chain.shaper;
 
       fohAnalyserRef.current = ctx.createAnalyser();
-      fohAnalyserRef.current.fftSize = 1024;
+      fohAnalyserRef.current.fftSize = 4096;
       fohAnalyserRef.current.smoothingTimeConstant = 0.78;
 
       fohGainRef.current.connect(chain.hpf);
@@ -880,12 +882,14 @@ function LiveConcertConsole() {
         setAudioOutputs(outputs);
 
         const patchNow = multiChannelPatchRef.current;
-        if (patchNow.sinkLabel && !outputs.some((d) => d.deviceId === patchNow.sinkId)) {
-          const matched = outputs.find(
-            (d) => d.label && d.label.toLowerCase() === patchNow.sinkLabel?.toLowerCase()
-          );
-          if (matched) {
-            setMultiChannelPatch((prev) => ({ ...prev, sinkId: matched.deviceId }));
+        if (patchNow.sinkId || patchNow.sinkLabel) {
+          const matched = findMatchingOutputDevice(outputs, patchNow.sinkId, patchNow.sinkLabel);
+          if (matched && (matched.deviceId !== patchNow.sinkId || matched.label !== patchNow.sinkLabel)) {
+            setMultiChannelPatch((prev) => ({
+              ...prev,
+              sinkId: matched.deviceId === 'default' ? '' : matched.deviceId,
+              sinkLabel: matched.label || prev.sinkLabel,
+            }));
           }
         }
       }
@@ -1046,10 +1050,22 @@ function LiveConcertConsole() {
     });
 
     const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+    const initialSink =
+      multiChannelPatchRef.current.sinkId && multiChannelPatchRef.current.sinkId !== 'default'
+        ? multiChannelPatchRef.current.sinkId
+        : '';
     try {
-      audioCtxRef.current = new AudioContextClass({ latencyHint: 'interactive' });
+      audioCtxRef.current = new AudioContextClass(
+        initialSink
+          ? ({ latencyHint: 'interactive', sinkId: initialSink } as any)
+          : { latencyHint: 'interactive' }
+      );
     } catch {
-      audioCtxRef.current = new AudioContextClass();
+      try {
+        audioCtxRef.current = new AudioContextClass({ latencyHint: 'interactive' });
+      } catch {
+        audioCtxRef.current = new AudioContextClass();
+      }
     }
     ensureDspGraph();
     applyAllDspParams(activeEqProfileRef.current);
@@ -2847,23 +2863,17 @@ function LiveConcertConsole() {
         activeStemsRef.current
       );
 
-      try {
-        ctx.destination.channelInterpretation = 'discrete';
-        ctx.destination.channelCountMode = 'explicit';
-        ctx.destination.channelCount = targetChannels;
-      } catch (err) {
-        console.warn('[LiveConcert] Error configurando destino multicanal discreto:', err);
-      }
+      const { activeChannels } = configureDiscreteMultichannelDestination(ctx, targetChannels);
 
       if (masterGainRef.current) {
-        masterGainRef.current.channelCount = targetChannels;
+        masterGainRef.current.channelCount = activeChannels;
         masterGainRef.current.channelCountMode = 'explicit';
         masterGainRef.current.channelInterpretation = 'discrete';
         masterGainRef.current.gain.value = masterVolumeRef.current;
         masterGainRef.current.connect(ctx.destination);
       }
 
-      mergerRef.current = ctx.createChannelMerger(targetChannels);
+      mergerRef.current = ctx.createChannelMerger(activeChannels);
       mergerRef.current.channelInterpretation = 'discrete';
       mergerRef.current.connect(masterGainRef.current!);
 
@@ -2879,7 +2889,7 @@ function LiveConcertConsole() {
       cueSplitterRef.current.connect(cueBalL, 0);
       cueSplitterRef.current.connect(cueBalR, 1);
 
-      const cuePatch = resolveCueIndices(patch.cueRouting, targetChannels);
+      const cuePatch = resolveCueIndices(patch.cueRouting, activeChannels);
       if (cuePatch.isMono) {
         cueMonoSumGainRef.current = ctx.createGain();
         cueMonoSumGainRef.current.gain.value = 0.707;
@@ -2944,7 +2954,7 @@ function LiveConcertConsole() {
             meterTap.connect(fohAnalyserRef.current!);
             stemTailNodesRef.current.push(meterTap);
 
-            const resolved = resolveConsoleTarget(target, targetChannels);
+            const resolved = resolveConsoleTarget(target, activeChannels);
             const splitter = ctx.createChannelSplitter(2);
             signalEnd.connect(splitter);
             stemTailNodesRef.current.push(splitter);
@@ -2971,7 +2981,7 @@ function LiveConcertConsole() {
         // Bus FOH Estéreo Real L/R (Split explícito de 2 canales para no colapsar estéreo a mono!)
         fohSplitterRef.current = ctx.createChannelSplitter(2);
         fohAnalyserRef.current!.connect(fohSplitterRef.current);
-        const [fohL, fohR] = resolvePairIndices(patch.fohPair, targetChannels);
+        const [fohL, fohR] = resolvePairIndices(patch.fohPair, activeChannels);
         connectStereoPairWithPolarity(
           fohSplitterRef.current,
           fohL,
@@ -3128,6 +3138,24 @@ function LiveConcertConsole() {
 
     if (ctx.state === 'suspended') {
       await ctx.resume();
+    }
+
+    if (typeof (ctx as any).setSinkId === 'function') {
+      const desiredSink =
+        multiChannelPatchRef.current.sinkId && multiChannelPatchRef.current.sinkId !== 'default'
+          ? multiChannelPatchRef.current.sinkId
+          : '';
+      if ((ctx as any).sinkId !== desiredSink) {
+        try {
+          await (ctx as any).setSinkId(desiredSink);
+          setSinkSwitchError(false);
+        } catch {
+          setSinkSwitchError(true);
+        }
+      }
+      const nextMaxCh = ctx.destination?.maxChannelCount || 2;
+      setHardwareMaxChannels(nextMaxCh);
+      buildRoutingGraph();
     }
 
     const gateId = ++playGateReqIdRef.current;
@@ -4095,7 +4123,11 @@ function LiveConcertConsole() {
 
           {/* Botón Semáforo Verificador Soundcheck & I/O */}
           {(() => {
-            const selectedOut = audioOutputs.find((d) => d.deviceId === multiChannelPatch.sinkId);
+            const selectedOut = findMatchingOutputDevice(
+              audioOutputs,
+              multiChannelPatch.sinkId,
+              multiChannelPatch.sinkLabel
+            );
             const sinkMissing = Boolean(
               multiChannelPatch.sinkId &&
                 multiChannelPatch.sinkId !== 'default' &&

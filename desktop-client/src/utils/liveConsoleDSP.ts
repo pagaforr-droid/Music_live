@@ -62,7 +62,15 @@ export type ConsoleStereoPair =
   | '9-10'
   | '11-12'
   | '13-14'
-  | '15-16';
+  | '15-16'
+  | '17-18'
+  | '19-20'
+  | '21-22'
+  | '23-24'
+  | '25-26'
+  | '27-28'
+  | '29-30'
+  | '31-32';
 
 export type ConsoleMonoChannel =
   | 'ch-1'
@@ -80,7 +88,23 @@ export type ConsoleMonoChannel =
   | 'ch-13'
   | 'ch-14'
   | 'ch-15'
-  | 'ch-16';
+  | 'ch-16'
+  | 'ch-17'
+  | 'ch-18'
+  | 'ch-19'
+  | 'ch-20'
+  | 'ch-21'
+  | 'ch-22'
+  | 'ch-23'
+  | 'ch-24'
+  | 'ch-25'
+  | 'ch-26'
+  | 'ch-27'
+  | 'ch-28'
+  | 'ch-29'
+  | 'ch-30'
+  | 'ch-31'
+  | 'ch-32';
 
 export type ConsoleTargetAssignment = ConsoleStereoPair | ConsoleMonoChannel;
 
@@ -102,6 +126,22 @@ export type CueRoutingTarget =
   | '14-mono'
   | '15-mono'
   | '16-mono'
+  | '17-mono'
+  | '18-mono'
+  | '19-mono'
+  | '20-mono'
+  | '21-mono'
+  | '22-mono'
+  | '23-mono'
+  | '24-mono'
+  | '25-mono'
+  | '26-mono'
+  | '27-mono'
+  | '28-mono'
+  | '29-mono'
+  | '30-mono'
+  | '31-mono'
+  | '32-mono'
   | ConsoleMonoChannel;
 
 export const CONSOLE_PAIR_OPTIONS: { value: ConsoleStereoPair; label: string; minChannels: number }[] = [
@@ -159,6 +199,80 @@ export const CUE_ROUTING_OPTIONS: { value: CueRoutingTarget; label: string; minC
   { value: '1-mono', label: 'Salida 1 Mono (Click+Guía)', minChannels: 1 },
   { value: '2-mono', label: 'Salida 2 Mono (Click+Guía)', minChannels: 2 },
 ];
+
+/**
+ * Genera opciones dinámicas de pares estéreo hasta 32 canales cuando la consola supera 16ch (ej. XR18, X32).
+ */
+export function getConsolePairOptionsForHardware(
+  maxHardwareChannels: number
+): { value: ConsoleStereoPair; label: string; minChannels: number }[] {
+  const cap = Math.min(32, Math.max(16, Math.ceil((maxHardwareChannels || 2) / 2) * 2));
+  if (cap <= 16) return CONSOLE_PAIR_OPTIONS;
+  const extended = [...CONSOLE_PAIR_OPTIONS];
+  for (let ch = 17; ch < cap; ch += 2) {
+    const val = `${ch}-${ch + 1}` as ConsoleStereoPair;
+    extended.push({
+      value: val,
+      label: `Out ${ch}–${ch + 1} (Estéreo L/R)`,
+      minChannels: ch + 1,
+    });
+  }
+  return extended;
+}
+
+/**
+ * Genera todas las salidas (pares estéreo + monos) hasta 32ch según el hardware detectado.
+ */
+export function getAllConsoleTargetOptionsForHardware(
+  maxHardwareChannels: number
+): { value: ConsoleTargetAssignment; label: string; minChannels: number }[] {
+  const cap = Math.min(32, Math.max(16, maxHardwareChannels || 2));
+  if (cap <= 16) return ALL_CONSOLE_TARGET_OPTIONS;
+  const pairs = getConsolePairOptionsForHardware(cap);
+  const monos: { value: ConsoleTargetAssignment; label: string; minChannels: number }[] = Array.from(
+    { length: cap },
+    (_, idx) => ({
+      value: `ch-${idx + 1}` as ConsoleMonoChannel,
+      label: `Out ${idx + 1} (Mono)`,
+      minChannels: idx + 1,
+    })
+  );
+  return [...pairs, ...monos];
+}
+
+/**
+ * Genera opciones de bus CUE hasta 32ch manteniendo el orden estándar para 1–16ch.
+ */
+export function getCueRoutingOptionsForHardware(
+  maxHardwareChannels: number
+): { value: CueRoutingTarget; label: string; minChannels: number }[] {
+  const cap = Math.min(32, Math.max(16, maxHardwareChannels || 2));
+  if (cap <= 16) return CUE_ROUTING_OPTIONS;
+  const extended = [...CUE_ROUTING_OPTIONS];
+  for (let ch = 17; ch <= cap; ch += 2) {
+    const pairEnd = Math.min(32, ch + 1);
+    if (pairEnd === ch + 1) {
+      extended.push({
+        value: `${ch}-${pairEnd}` as CueRoutingTarget,
+        label: `Salidas ${ch}–${pairEnd} (${ch}=Click, ${pairEnd}=Guía)`,
+        minChannels: pairEnd,
+      });
+    }
+    extended.push({
+      value: `${ch}-mono` as CueRoutingTarget,
+      label: `Salida ${ch} Mono (Click+Guía)`,
+      minChannels: ch,
+    });
+    if (pairEnd === ch + 1) {
+      extended.push({
+        value: `${pairEnd}-mono` as CueRoutingTarget,
+        label: `Salida ${pairEnd} Mono (Click+Guía)`,
+        minChannels: pairEnd,
+      });
+    }
+  }
+  return extended;
+}
 
 export type StemBusGroupId =
   | 'drums_perc'
@@ -260,6 +374,7 @@ export interface VenueRigProfile {
   routingMode: RoutingMode;
   patch: MultiChannelPatchConfig;
   eqPresetId?: string;
+  eqProfile?: StageEqProfile;
   updatedAt: string;
 }
 
@@ -409,6 +524,29 @@ export function normalizeMultiChannelPatch(
   };
 }
 
+export function normalizeStageEqProfile(
+  raw?: Partial<StageEqProfile> | null
+): StageEqProfile {
+  const src = raw || {};
+  const validHpf: HpfCutoffOption =
+    src.hpfFreq === 40 || src.hpfFreq === 80 || src.hpfFreq === 110 ? src.hpfFreq : 0;
+  const validCueTone: CueToneMode =
+    src.cueTone === 'warm_wood' || src.cueTone === 'clear_voice' ? src.cueTone : 'normal';
+  const gains = Array.from({ length: 18 }, (_, i) => {
+    const val = Array.isArray(src.gains) ? Number(src.gains[i]) : 0;
+    return Number.isFinite(val) ? Math.max(-12, Math.min(12, val)) : 0;
+  });
+
+  return {
+    enabled: src.enabled !== undefined ? Boolean(src.enabled) : true,
+    presetId: typeof src.presetId === 'string' && src.presetId ? src.presetId : 'flat',
+    hpfFreq: validHpf,
+    gains,
+    limiterEnabled: src.limiterEnabled !== undefined ? Boolean(src.limiterEnabled) : true,
+    cueTone: validCueTone,
+  };
+}
+
 export function loadNormalizedMultiChannelPatch(): MultiChannelPatchConfig {
   const loaded = loadStoredJson<MultiChannelPatchConfig>(
     LIVE_STORAGE_KEYS.MC_PATCH,
@@ -489,6 +627,10 @@ export function parseImportedVenueProfilesJson(rawJson: string): VenueRigProfile
           : 'StereoInEar',
       patch: normalizeMultiChannelPatch(item.patch),
       eqPresetId: typeof item.eqPresetId === 'string' ? item.eqPresetId : undefined,
+      eqProfile:
+        item.eqProfile && typeof item.eqProfile === 'object'
+          ? normalizeStageEqProfile(item.eqProfile)
+          : undefined,
       updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : new Date().toISOString(),
     }));
 }
@@ -911,7 +1053,7 @@ export function analyzeStagePatch(
   const isFallbackSplit = routingMode === 'MultiChannel' && safeMaxCh < 4;
   const effectiveRoutingMode: RoutingMode = isFallbackSplit ? 'StereoSplit' : routingMode;
 
-  const channelCountToDisplay = Math.max(4, Math.min(16, safeMaxCh >= 4 ? safeMaxCh : 4));
+  const channelCountToDisplay = Math.max(4, Math.min(32, safeMaxCh >= 4 ? safeMaxCh : 4));
   const channelAssignments: { roles: ChannelRoleBadge[] }[] = Array.from(
     { length: channelCountToDisplay },
     () => ({ roles: [] })
@@ -1179,6 +1321,215 @@ export function detectWdmPairGroups(
   return wdmGroups;
 }
 
+export interface DiscreteDestinationConfigResult {
+  activeChannels: number;
+  requestedChannels: number;
+  driverClamped: boolean;
+}
+
+/**
+ * Configura AudioDestinationNode en modo multicanal discreto negociando conteos aceptados
+ * por drivers WASAPI/CoreAudio/USB (muchos drivers solo aceptan maxChannelCount o pares y rechazan conteos impares).
+ */
+export function configureDiscreteMultichannelDestination(
+  ctx: AudioContext,
+  requestedChannels: number
+): DiscreteDestinationConfigResult {
+  const dest = ctx.destination as AudioDestinationNode;
+  const maxHw = Math.min(32, Math.max(2, dest?.maxChannelCount || 2));
+  const safeReq = Math.min(maxHw, Math.max(4, requestedChannels || 4));
+
+  try {
+    dest.channelInterpretation = 'discrete';
+    dest.channelCountMode = 'explicit';
+  } catch {}
+
+  const evenReq = safeReq % 2 === 0 ? safeReq : Math.min(maxHw, safeReq + 1);
+  const candidates = Array.from(new Set([maxHw, evenReq, safeReq])).filter(
+    (c) => c >= 2 && c <= maxHw
+  );
+
+  let applied = false;
+  for (const cand of candidates) {
+    try {
+      dest.channelCount = cand;
+      if (dest.channelCount === cand || dest.channelCount >= safeReq) {
+        applied = true;
+        break;
+      }
+    } catch {}
+  }
+
+  if (!applied && maxHw >= 2) {
+    try {
+      dest.channelCount = maxHw;
+    } catch {}
+  }
+
+  const activeChannels = Math.max(2, Math.min(32, dest?.channelCount || maxHw));
+  return {
+    activeChannels,
+    requestedChannels: safeReq,
+    driverClamped: activeChannels < safeReq,
+  };
+}
+
+export interface StageCueToneNodes {
+  lowpass: BiquadFilterNode;
+  peak: BiquadFilterNode;
+  input: AudioNode;
+  output: AudioNode;
+}
+
+export function createStageCueToneNodes(ctx: AudioContext): StageCueToneNodes {
+  const lowpass = ctx.createBiquadFilter();
+  lowpass.type = 'lowpass';
+  lowpass.frequency.value = 20000;
+  lowpass.Q.value = 0.707;
+
+  const peak = ctx.createBiquadFilter();
+  peak.type = 'peaking';
+  peak.frequency.value = 1800;
+  peak.Q.value = 1.1;
+  peak.gain.value = 0;
+
+  lowpass.connect(peak);
+  return { lowpass, peak, input: lowpass, output: peak };
+}
+
+export function applyCueToneToNodes(
+  ctx: AudioContext,
+  nodes: StageCueToneNodes,
+  cueTone: CueToneMode
+): void {
+  const now = ctx.currentTime;
+  if (cueTone === 'warm_wood') {
+    nodes.lowpass.frequency.setTargetAtTime(3400, now, 0.02);
+    nodes.peak.frequency.setTargetAtTime(650, now, 0.02);
+    nodes.peak.gain.setTargetAtTime(2.5, now, 0.02);
+  } else if (cueTone === 'clear_voice') {
+    nodes.lowpass.frequency.setTargetAtTime(12000, now, 0.02);
+    nodes.peak.frequency.setTargetAtTime(2100, now, 0.02);
+    nodes.peak.gain.setTargetAtTime(4.0, now, 0.02);
+  } else {
+    nodes.lowpass.frequency.setTargetAtTime(20000, now, 0.02);
+    nodes.peak.frequency.setTargetAtTime(1800, now, 0.02);
+    nodes.peak.gain.setTargetAtTime(0, now, 0.02);
+  }
+}
+
+/**
+ * Calcula los niveles normalizados (0..1) de las 18 bandas ISO de STAGE_EQ_18_BANDS
+ * usando límites geométricos de octava fraccional e interpolación sub-bin en graves (31–63 Hz).
+ */
+export function compute18BandRtaLevels(
+  freqData: Uint8Array,
+  sampleRate: number,
+  fftSize: number
+): number[] {
+  const safeSr = Math.max(8000, sampleRate || 48000);
+  const safeFft = Math.max(256, fftSize || (freqData.length > 0 ? freqData.length * 2 : 1024));
+  const binCount = freqData.length;
+  if (binCount === 0) return new Array(STAGE_EQ_18_BANDS.length).fill(0);
+
+  const nyquist = safeSr * 0.5;
+  return STAGE_EQ_18_BANDS.map((band, idx) => {
+    const fLow =
+      idx === 0
+        ? band.freq * 0.75
+        : Math.sqrt(STAGE_EQ_18_BANDS[idx - 1].freq * band.freq);
+    const fHigh =
+      idx === STAGE_EQ_18_BANDS.length - 1
+        ? Math.min(nyquist * 0.98, band.freq * 1.33)
+        : Math.sqrt(band.freq * STAGE_EQ_18_BANDS[idx + 1].freq);
+
+    const exactCenter = (band.freq * safeFft) / safeSr;
+    const binLow = (fLow * safeFft) / safeSr;
+    const binHigh = (fHigh * safeFft) / safeSr;
+
+    const firstInt = Math.max(1, Math.ceil(binLow));
+    const lastInt = Math.min(binCount - 1, Math.floor(binHigh));
+
+    if (lastInt > firstInt) {
+      let peakByte = 0;
+      let sumSq = 0;
+      let count = 0;
+      for (let b = firstInt; b <= lastInt; b++) {
+        const val = freqData[b] || 0;
+        if (val > peakByte) peakByte = val;
+        sumSq += val * val;
+        count++;
+      }
+      const rmsByte = count > 0 ? Math.sqrt(sumSq / count) : peakByte;
+      return Math.max(0, Math.min(1, (peakByte * 0.65 + rmsByte * 0.35) / 255));
+    }
+
+    const lowIdx = Math.max(1, Math.min(binCount - 1, Math.floor(exactCenter)));
+    const highIdx = Math.max(1, Math.min(binCount - 1, lowIdx + 1));
+    const frac = Math.max(0, Math.min(1, exactCenter - Math.floor(exactCenter)));
+    const interp = (freqData[lowIdx] || 0) * (1 - frac) + (freqData[highIdx] || 0) * frac;
+    return Math.max(0, Math.min(1, interp / 255));
+  });
+}
+
+export function stripOsAudioAliasPrefix(label: string): string {
+  return String(label || '')
+    .replace(/^(default|predeterminado|communications|comunicaciones)\s*-\s*/i, '')
+    .trim();
+}
+
+export function normalizeHardwareModelSignature(label: string): string {
+  const stripped = stripOsAudioAliasPrefix(label);
+  const paren = extractTrailingParenGroup(stripped);
+  const target = (paren || stripped)
+    .replace(/^\d+\s*-\s*/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  return target;
+}
+
+export function findMatchingOutputDevice<T extends { deviceId: string; label: string }>(
+  devices: T[],
+  sinkId?: string,
+  sinkLabel?: string
+): T | null {
+  if (!Array.isArray(devices) || devices.length === 0) return null;
+
+  if (sinkId && sinkId !== 'default') {
+    const byId = devices.find((d) => d.deviceId === sinkId);
+    if (byId) return byId;
+  }
+
+  const cleanSavedLabel = stripOsAudioAliasPrefix(sinkLabel || '');
+  if (!cleanSavedLabel) return null;
+
+  const nonCommDevices = devices.filter((d) => d.deviceId !== 'communications');
+  const exactLabel = nonCommDevices.find(
+    (d) => stripOsAudioAliasPrefix(d.label).toLowerCase() === cleanSavedLabel.toLowerCase()
+  );
+  if (exactLabel) return exactLabel;
+
+  const targetSig = normalizeHardwareModelSignature(cleanSavedLabel);
+  if (targetSig.length >= 4) {
+    const physical = nonCommDevices.filter((d) => d.deviceId !== 'default');
+    const sigMatches = physical.filter(
+      (d) => normalizeHardwareModelSignature(d.label) === targetSig
+    );
+    if (sigMatches.length === 1) {
+      return sigMatches[0];
+    }
+  }
+
+  return null;
+}
+
+export function isKnownMultichannelConsoleLabel(label: string): boolean {
+  return /\b(x-?usb|xr18|x18|x32|m32|wing|scarlett\s*(4i4|8i6|18i\d+)|clarett|umc\s*(404|1820)|allen\s*&?\s*heath|qu-\d+|sq-\d+|dlive|avantis|yamaha\s*(tf|ql|cl|dm\d)|dante|madi|ultralite|motu|apollo|volt\s*4|audiofuse|presonus\s*studio\s*(68|18\d+)|tascam\s*us-(4x4|16x08)|zoom\s*(l-\d+|u-44))\b/i.test(
+    label || ''
+  );
+}
+
 /**
  * Hardware Probe Universal: Inspecciona todas las salidas de audio disponibles
  * en cualquier dispositivo (Windows, Mac, Linux, Tablet) y mide sus canales discretos reales.
@@ -1202,6 +1553,8 @@ export interface HardwareProbeReport {
   platformSummary: string;
   supportsSetSinkId: boolean;
   labelsHidden: boolean;
+  unlockStatus?: 'idle' | 'unlocked' | 'denied' | 'no_input_device';
+  consoleStereoClampedSuspects?: string[];
   devices: ProbedAudioDevice[];
   bestMaxChannels: number;
   rigTier: RigHardwareTier;
@@ -1209,13 +1562,32 @@ export interface HardwareProbeReport {
   audioContextState: AudioContextState;
 }
 
+async function tryResumeAudioContextBounded(ctx: AudioContext, timeoutMs = 80): Promise<void> {
+  if (!ctx || ctx.state !== 'suspended') return;
+  try {
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      ctx.resume().catch(() => {}),
+      new Promise<void>((resolve) => {
+        timerId = globalThis.setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+    if (timerId !== undefined) globalThis.clearTimeout(timerId);
+  } catch {}
+}
+
 export async function probeAudioHardware(options?: { unlockLabels?: boolean }): Promise<HardwareProbeReport> {
+  let unlockStatus: HardwareProbeReport['unlockStatus'] = 'idle';
   if (options?.unlockLabels && navigator.mediaDevices?.getUserMedia) {
     try {
       const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       tempStream.getTracks().forEach((t) => t.stop());
-    } catch {
-      // El usuario rechazó el permiso o no hay micrófono; continuamos sin bloquear el escaneo
+      unlockStatus = 'unlocked';
+    } catch (err: any) {
+      unlockStatus =
+        err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError'
+          ? 'no_input_device'
+          : 'denied';
     }
   }
 
@@ -1223,20 +1595,22 @@ export async function probeAudioHardware(options?: { unlockLabels?: boolean }): 
     (typeof window !== 'undefined' && (window.AudioContext || (window as any).webkitAudioContext)) ||
     (globalThis as any).AudioContext ||
     (globalThis as any).webkitAudioContext;
-  const probeCtx = new AudioContextClass();
-  if (probeCtx.state === 'suspended') {
-    try {
-      await probeCtx.resume();
-    } catch {}
-  }
 
-  const defaultMaxCh = probeCtx.destination.maxChannelCount || 2;
-  const defaultSampleRate = probeCtx.sampleRate || 48000;
-  const defaultLatencyMs = Math.round(
-    (((probeCtx as any).baseLatency || 0) + ((probeCtx as any).outputLatency || 0)) * 1000 * 10
-  ) / 10;
+  const baseCtx = new AudioContextClass();
+  await tryResumeAudioContextBounded(baseCtx, 80);
 
-  const supportsSetSinkId = typeof (probeCtx as any).setSinkId === 'function';
+  const defaultMaxCh = baseCtx.destination?.maxChannelCount || 2;
+  const defaultSampleRate = baseCtx.sampleRate || 48000;
+  const defaultLatencyMs =
+    Math.round(
+      (((baseCtx as any).baseLatency || 0) + ((baseCtx as any).outputLatency || 0)) * 1000 * 10
+    ) / 10;
+  const supportsSetSinkId = typeof (baseCtx as any).setSinkId === 'function';
+  const preCloseCtxState: AudioContextState = baseCtx.state;
+  try {
+    await baseCtx.close();
+  } catch {}
+
   let rawOutputs: MediaDeviceInfo[] = [];
   try {
     if (navigator.mediaDevices?.enumerateDevices) {
@@ -1245,75 +1619,138 @@ export async function probeAudioHardware(options?: { unlockLabels?: boolean }): 
     }
   } catch {}
 
+  const rawPhysical = rawOutputs.filter(
+    (d) => d.deviceId !== 'default' && d.deviceId !== 'communications'
+  );
   const labelsHidden =
-    rawOutputs.length > 0 && rawOutputs.every((d) => !d.label || d.label.trim() === '');
+    rawOutputs.length > 0 &&
+    (rawPhysical.length > 0
+      ? rawPhysical.some((d) => !d.label || d.label.trim() === '')
+      : rawOutputs.some((d) => !d.label || d.label.trim() === ''));
+
+  // Filtrar 'communications' (ducking Windows -80%) cuando existan otras salidas
+  const withoutComm =
+    rawOutputs.length > 1
+      ? rawOutputs.filter((d) => d.deviceId !== 'communications')
+      : rawOutputs;
+
+  // Deduplicar el alias 'default' cuando apunta al mismo endpoint físico ya listado
+  const defaultEntry = withoutComm.find((d) => d.deviceId === 'default');
+  let defaultMappedPhysicalId: string | null = null;
+  if (defaultEntry) {
+    const physicalCandidates = withoutComm.filter((d) => d.deviceId !== 'default');
+    const cleanDefaultLabel = stripOsAudioAliasPrefix(defaultEntry.label).toLowerCase();
+    const byGroupAndLabel = physicalCandidates.find(
+      (d) =>
+        (defaultEntry.groupId &&
+          d.groupId === defaultEntry.groupId &&
+          (!cleanDefaultLabel || d.label.toLowerCase() === cleanDefaultLabel)) ||
+        (cleanDefaultLabel && d.label.toLowerCase() === cleanDefaultLabel)
+    );
+    const byUniqueGroup =
+      !byGroupAndLabel && defaultEntry.groupId
+        ? physicalCandidates.filter((d) => d.groupId === defaultEntry.groupId)
+        : [];
+    const matchedPhysical = byGroupAndLabel || (byUniqueGroup.length === 1 ? byUniqueGroup[0] : null);
+    if (matchedPhysical) {
+      defaultMappedPhysicalId = matchedPhysical.deviceId;
+    }
+  }
+
+  const dedupedOutputs = defaultMappedPhysicalId
+    ? withoutComm.filter((d) => d.deviceId !== 'default')
+    : withoutComm;
 
   const probedDevices: ProbedAudioDevice[] = [];
-  let preCloseCtxState: AudioContextState = probeCtx.state;
 
-  try {
-    if (rawOutputs.length === 0) {
-      probedDevices.push({
-        deviceId: '',
-        label: 'Salida de Audio Principal del Dispositivo',
-        groupId: 'default',
-        isDefault: true,
-        maxChannels: defaultMaxCh,
-        sampleRate: defaultSampleRate,
-        latencyMs: defaultLatencyMs,
-        supportsSinkSwitch: false,
-        isBluetoothSuspect: false,
-      });
-    } else {
-      for (let i = 0; i < rawOutputs.length; i++) {
-        const dev = rawOutputs[i];
-        let maxCh = defaultMaxCh;
-        let sRate = defaultSampleRate;
-        let latMs = defaultLatencyMs;
+  if (dedupedOutputs.length === 0) {
+    probedDevices.push({
+      deviceId: '',
+      label: 'Salida de Audio Principal del Dispositivo',
+      groupId: 'default',
+      isDefault: true,
+      maxChannels: defaultMaxCh,
+      sampleRate: defaultSampleRate,
+      latencyMs: defaultLatencyMs,
+      supportsSinkSwitch: false,
+      isBluetoothSuspect: false,
+    });
+  } else {
+    for (let i = 0; i < dedupedOutputs.length; i++) {
+      const dev = dedupedOutputs[i];
+      let maxCh = defaultMaxCh;
+      let sRate = defaultSampleRate;
+      let latMs = defaultLatencyMs;
 
-        if (supportsSetSinkId) {
+      if (supportsSetSinkId) {
+        const targetSink = dev.deviceId === 'default' ? '' : dev.deviceId;
+        let devCtx: AudioContext | null = null;
+        try {
           try {
-            await (probeCtx as any).setSinkId(dev.deviceId === 'default' ? '' : dev.deviceId);
-            maxCh = probeCtx.destination.maxChannelCount || 2;
-            sRate = probeCtx.sampleRate || 48000;
-            const rawLat = ((probeCtx as any).baseLatency || 0) + ((probeCtx as any).outputLatency || 0);
-            latMs = Math.round(rawLat * 1000 * 10) / 10;
+            devCtx = new AudioContextClass(
+              targetSink ? ({ sinkId: targetSink, latencyHint: 'interactive' } as any) : undefined
+            );
           } catch {
-            // Restaurar valores base del sistema para jamás heredar canales de la iteración anterior
-            maxCh = defaultMaxCh;
-            sRate = defaultSampleRate;
-            latMs = defaultLatencyMs;
+            devCtx = new AudioContextClass();
+          }
+          await tryResumeAudioContextBounded(devCtx!, 50);
+          if (typeof (devCtx as any).setSinkId === 'function' && (devCtx as any).sinkId !== targetSink) {
+            await (devCtx as any).setSinkId(targetSink);
+          }
+          maxCh = devCtx!.destination?.maxChannelCount || 2;
+          sRate = devCtx!.sampleRate || defaultSampleRate;
+          const rawLat = ((devCtx as any).baseLatency || 0) + ((devCtx as any).outputLatency || 0);
+          latMs = Math.round(rawLat * 1000 * 10) / 10;
+        } catch {
+          maxCh = defaultMaxCh;
+          sRate = defaultSampleRate;
+          latMs = defaultLatencyMs;
+        } finally {
+          if (devCtx) {
+            try {
+              await devCtx.close();
+            } catch {}
           }
         }
-
-        const label = dev.label || `Salida de Audio #${i + 1}`;
-        probedDevices.push({
-          deviceId: dev.deviceId,
-          label,
-          groupId: dev.groupId || '',
-          isDefault: dev.deviceId === 'default' || (i === 0 && !rawOutputs.some((d) => d.deviceId === 'default')),
-          maxChannels: maxCh,
-          sampleRate: sRate,
-          latencyMs: latMs,
-          supportsSinkSwitch: supportsSetSinkId,
-          isBluetoothSuspect: isBluetoothAudioLabel(label) || latMs >= 95,
-        });
       }
+
+      const rawLabel = dev.label || `Salida de Audio #${i + 1}`;
+      const label = dev.deviceId === 'default' ? stripOsAudioAliasPrefix(rawLabel) || rawLabel : rawLabel;
+      const isDefault =
+        dev.deviceId === 'default' ||
+        (defaultMappedPhysicalId !== null && dev.deviceId === defaultMappedPhysicalId) ||
+        (defaultMappedPhysicalId === null &&
+          i === 0 &&
+          !dedupedOutputs.some((d) => d.deviceId === 'default'));
+
+      probedDevices.push({
+        deviceId: dev.deviceId,
+        label,
+        groupId: dev.groupId || '',
+        isDefault,
+        maxChannels: maxCh,
+        sampleRate: sRate,
+        latencyMs: latMs,
+        supportsSinkSwitch: supportsSetSinkId,
+        isBluetoothSuspect: isBluetoothAudioLabel(label) || latMs >= 95,
+      });
     }
-    preCloseCtxState = probeCtx.state;
-  } finally {
-    try {
-      await probeCtx.close();
-    } catch {}
   }
 
   const bestMaxChannels = probedDevices.reduce((max, d) => Math.max(max, d.maxChannels), 2);
 
-  // Filtrar alias virtuales ('default', 'communications') antes de detectar pares WDM divididos
   const physicalEndpoints = probedDevices.filter(
     (d) => d.deviceId !== 'default' && d.deviceId !== 'communications'
   );
   const wdmPairGroups = detectWdmPairGroups(physicalEndpoints);
+
+  const consoleStereoClampedSuspects = Array.from(
+    new Set(
+      physicalEndpoints
+        .filter((d) => d.maxChannels <= 2 && isKnownMultichannelConsoleLabel(d.label))
+        .map((d) => d.label)
+    )
+  );
 
   let rigTier: RigHardwareTier = 'stereo_universal';
   if (bestMaxChannels >= 4) {
@@ -1338,6 +1775,8 @@ export async function probeAudioHardware(options?: { unlockLabels?: boolean }): 
     platformSummary,
     supportsSetSinkId,
     labelsHidden,
+    unlockStatus,
+    consoleStereoClampedSuspects,
     devices: probedDevices,
     bestMaxChannels,
     rigTier,
@@ -1347,9 +1786,7 @@ export async function probeAudioHardware(options?: { unlockLabels?: boolean }): 
 }
 
 function normalizeHardwareAlias(label: string): string {
-  const parent = extractTrailingParenGroup(label);
-  const base = (parent || label).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-  return base;
+  return normalizeHardwareModelSignature(label);
 }
 
 /**
@@ -1389,7 +1826,8 @@ export function findMatchingVenueProfile(
       currentRoutingMode === prof.routingMode &&
       (currentPatch.sinkLabel?.toLowerCase() === prof.deviceLabel.toLowerCase() ||
         currentPatch.sinkLabel?.toLowerCase() === matchDev.label.toLowerCase() ||
-        currentPatch.sinkId === matchDev.deviceId);
+        currentPatch.sinkId === matchDev.deviceId ||
+        (currentPatch.sinkId === '' && matchDev.isDefault));
     if (!alreadyActive) {
       return { profile: prof, device: matchDev };
     }

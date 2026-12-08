@@ -2,22 +2,30 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CUE_ROUTING_OPTIONS,
   DEFAULT_MULTICHANNEL_PATCH,
+  DEFAULT_STAGE_EQ_PROFILE,
   HardwareProbeReport,
   MultiChannelPatchConfig,
+  STAGE_EQ_18_BANDS,
   StageStemInput,
   VenueRigProfile,
   analyzeStagePatch,
+  compute18BandRtaLevels,
   computeCueBalanceGains,
   computeEqAutoHeadroomGain,
   computeRequiredMergerChannels,
+  configureDiscreteMultichannelDestination,
   detectOutOfRangeAssignments,
   detectStemRuleKey,
   detectWdmPairGroups,
   extractTrailingParenGroup,
+  findMatchingOutputDevice,
   findMatchingVenueProfile,
+  getConsolePairOptionsForHardware,
   isBluetoothAudioLabel,
   isDeviceBluetoothSuspect,
+  normalizeHardwareModelSignature,
   normalizeMultiChannelPatch,
+  normalizeStageEqProfile,
   notifyStageIoUpdated,
   parseImportedVenueProfilesJson,
   probeAudioHardware,
@@ -381,5 +389,158 @@ describe('Venue profiles import/export, matching & sync origin filtering', () =>
 
     expect(received).toEqual(['live_concert']);
     unsub();
+  });
+});
+
+describe('Professional Soundcheck DSP & Hardware Recognition Upgrades', () => {
+  it('negotiates driver-safe discrete channel counts (never getting stuck at 2ch on odd channel rejections)', () => {
+    let channelCountVal = 2;
+    const mockCtx: any = {
+      destination: {
+        maxChannelCount: 8,
+        channelInterpretation: 'speakers',
+        channelCountMode: 'max',
+        get channelCount() {
+          return channelCountVal;
+        },
+        set channelCount(next: number) {
+          // Simulate ASIO/WASAPI driver rejecting odd channel counts like 5 while accepting 8
+          if (next === 5) {
+            throw new Error('NotSupportedError: odd channel count rejected');
+          }
+          channelCountVal = next;
+        },
+      },
+    };
+
+    const res = configureDiscreteMultichannelDestination(mockCtx, 5);
+    expect(res.activeChannels).toBe(8);
+    expect(res.driverClamped).toBe(false);
+    expect(mockCtx.destination.channelInterpretation).toBe('discrete');
+    expect(mockCtx.destination.channelCountMode).toBe('explicit');
+    expect(mockCtx.destination.channelCount).toBe(8);
+  });
+
+  it('reconnects USB consoles across OS port renumbering (2- ...) and strips OS alias prefixes', () => {
+    expect(normalizeHardwareModelSignature('Default - Altavoces (2- Behringer X-USB)')).toBe(
+      'behringer x usb'
+    );
+    const devices = [
+      { deviceId: 'default', label: 'Predeterminado - Altavoces (Realtek)' },
+      { deviceId: 'dev_usb_new', label: 'Altavoces (2- Behringer X-USB)' },
+    ];
+    const matched = findMatchingOutputDevice(devices, 'old_usb_id', 'Altavoces (Behringer X-USB)');
+    expect(matched?.deviceId).toBe('dev_usb_new');
+  });
+
+  it('probes each device in isolated context (per-device sampleRate), dedupes communications/default, flags hidden USB labels & 2ch clamped consoles', async () => {
+    class IsolatedSinkMockAudioContext {
+      state: AudioContextState = 'running';
+      sampleRate = 48000;
+      baseLatency = 0.01;
+      outputLatency = 0.01;
+      sinkId = '';
+      destination = { maxChannelCount: 2 };
+      constructor(opts?: { sinkId?: string }) {
+        if (opts?.sinkId === 'xr18_usb') {
+          this.sinkId = 'xr18_usb';
+          this.sampleRate = 44100;
+          this.destination.maxChannelCount = 2; // Clamped to stereo by OS driver!
+        } else if (opts?.sinkId === 'multi32') {
+          this.sinkId = 'multi32';
+          this.sampleRate = 96000;
+          this.destination.maxChannelCount = 32;
+        }
+      }
+      async resume() {}
+      async close() { this.state = 'closed'; }
+      async setSinkId(id: string) {
+        this.sinkId = id;
+      }
+    }
+
+    vi.stubGlobal('AudioContext', IsolatedSinkMockAudioContext);
+    vi.stubGlobal('window', { AudioContext: IsolatedSinkMockAudioContext });
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      mediaDevices: {
+        enumerateDevices: async () => [
+          { kind: 'audiooutput', deviceId: 'default', label: 'Predeterminado - Realtek', groupId: 'g_def' },
+          { kind: 'audiooutput', deviceId: 'communications', label: 'Comunicaciones - Realtek', groupId: 'g_def' },
+          { kind: 'audiooutput', deviceId: 'realtek_phys', label: 'Realtek', groupId: 'g_def' },
+          { kind: 'audiooutput', deviceId: 'xr18_usb', label: 'Altavoces (Behringer X-USB)', groupId: 'g_xr18' },
+          { kind: 'audiooutput', deviceId: 'hidden_usb', label: '', groupId: 'g_hidden' },
+        ],
+      },
+    });
+
+    const report = await probeAudioHardware({ unlockLabels: false });
+    // 'communications' and redundant 'default' alias matching 'realtek_phys' are cleanly deduped
+    expect(report.devices.some((d) => d.deviceId === 'communications')).toBe(false);
+    expect(report.devices.some((d) => d.deviceId === 'default')).toBe(false);
+    expect(report.devices.find((d) => d.deviceId === 'realtek_phys')?.isDefault).toBe(true);
+    // Per-device native sample rate preserved cleanly
+    expect(report.devices.find((d) => d.deviceId === 'xr18_usb')?.sampleRate).toBe(44100);
+    // Labels hidden detected accurately when physical endpoint lacks label even though 'default' had one
+    expect(report.labelsHidden).toBe(true);
+    // Known multichannel console clamped to 2ch is flagged for OS driver guidance
+    expect(report.consoleStereoClampedSuspects).toEqual(['Altavoces (Behringer X-USB)']);
+  });
+
+  it('computes distinct sub-bin 18-band RTA levels for 31Hz, 45Hz, 63Hz and high bands at 4096 FFT', () => {
+    const fftSize = 4096;
+    const sr = 48000;
+    const freqData = new Uint8Array(fftSize / 2);
+    // Place pure tone peak right at 45 Hz (bin ~3.84 -> bins 3 and 4)
+    freqData[4] = 240;
+    // Place high energy at 10 kHz (~bin 853)
+    freqData[Math.round((10000 * fftSize) / sr)] = 200;
+
+    const levels = compute18BandRtaLevels(freqData, sr, fftSize);
+    expect(levels).toHaveLength(STAGE_EQ_18_BANDS.length);
+    // Band 1 (45 Hz) dominates over Band 0 (31 Hz) and Band 2 (63 Hz) instead of clamping all to bin 1!
+    expect(levels[1]).toBeGreaterThan(levels[0] + 0.3);
+    expect(levels[1]).toBeGreaterThan(levels[2] + 0.3);
+    // Band 16 (10 kHz) sees the 10 kHz peak clearly
+    expect(levels[16]).toBeGreaterThan(0.5);
+  });
+
+  it('round-trips full custom 18-band eqProfile inside VenueRigProfile JSON and supports >16ch hardware options', () => {
+    const customGains = DEFAULT_STAGE_EQ_PROFILE.gains.map((_, i) => (i === 6 ? -4.5 : i === 13 ? 2.5 : 0));
+    const sample: VenueRigProfile = {
+      id: 'rig_custom_eq',
+      name: 'Hall Principal 18ch',
+      deviceLabel: 'XR18',
+      sinkId: 'xr18',
+      routingMode: 'MultiChannel',
+      patch: makePatch({ cueRouting: '17-mono', fohPair: '1-2' }),
+      eqPresetId: 'custom',
+      eqProfile: normalizeStageEqProfile({
+        enabled: true,
+        presetId: 'custom',
+        hpfFreq: 80,
+        gains: customGains,
+        limiterEnabled: true,
+        cueTone: 'clear_voice',
+      }),
+      updatedAt: '2026-12-08T10:00:00.000Z',
+    };
+
+    const parsed = parseImportedVenueProfilesJson(serializeVenueProfilesJson([sample]));
+    expect(parsed[0].eqProfile?.hpfFreq).toBe(80);
+    expect(parsed[0].eqProfile?.cueTone).toBe('clear_voice');
+    expect(parsed[0].eqProfile?.gains[6]).toBe(-4.5);
+    expect(parsed[0].eqProfile?.gains[13]).toBe(2.5);
+
+    const opts18 = getConsolePairOptionsForHardware(18);
+    expect(opts18.some((o) => o.value === '17-18')).toBe(true);
+    const analysis18 = analyzeStagePatch(
+      'MultiChannel',
+      makePatch({ cueRouting: '17-mono', fohPair: '1-2' }),
+      18,
+      []
+    );
+    expect(analysis18.channelAssignments).toHaveLength(18);
+    expect(analysis18.outOfRangeIssues).toEqual([]);
   });
 });

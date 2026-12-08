@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CAL_MINUS_18_DBFS_AMP, startTestSignalGenerator } from '../soundcheckSynthesis';
+import {
+  CAL_MINUS_18_DBFS_AMP,
+  startCueStereoTestGenerator,
+  startTestSignalGenerator,
+} from '../soundcheckSynthesis';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -107,6 +111,56 @@ describe('soundcheckSynthesis signal generator', () => {
     // Stopping before delayed tone prevents continuous oscillator spawn
     handle.stop();
     vi.advanceTimersByTime(5000);
+    expect(createdOscs).toHaveLength(2);
+  });
+
+  it('supports up to 32-channel acoustic ID pips and 55 Hz sub pulse generation', () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('window', globalThis);
+    const { ctx, createdOscs } = createMockAudioContext();
+    const dest = {} as AudioNode;
+
+    // CH 18 = 4 low markers (4*4=16) + 2 high pips = 6 oscillators initially
+    const pips18 = startTestSignalGenerator(ctx, dest, 'tone', {
+      channelNumber: 18,
+      includeChannelIdPips: true,
+      isActive: () => true,
+    });
+    expect(createdOscs).toHaveLength(6);
+    pips18.stop();
+
+    const subMock = createMockAudioContext();
+    const subHandle = startTestSignalGenerator(subMock.ctx, dest, 'sub_55', {
+      isActive: () => true,
+    });
+    expect(subMock.createdOscs).toHaveLength(1);
+    expect(subMock.createdOscs[0].frequency.setValueAtTime).toHaveBeenCalledWith(55, 0);
+    subHandle.stop();
+    expect(subMock.createdOscs[0].stop).toHaveBeenCalled();
+  });
+
+  it('schedules discrete CUE Left Click and CUE Right Guide reference pulses and cleans up cleanly', () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('window', globalThis);
+    const { ctx, createdOscs, createdGains } = createMockAudioContext();
+    const clickDest = {} as AudioNode;
+    const guideDest = {} as AudioNode;
+
+    const cueHandle = startCueStereoTestGenerator(ctx, clickDest, guideDest, {
+      isActive: () => true,
+    });
+
+    // Beat 1 fires both 1200 Hz Click and 659.25 Hz Guide reference
+    expect(createdOscs).toHaveLength(2);
+    expect(createdOscs[0].frequency.setValueAtTime).toHaveBeenCalledWith(1200, 0);
+    expect(createdOscs[1].frequency.setValueAtTime).toHaveBeenCalledWith(659.25, 0);
+    expect(createdGains[0].connect).toHaveBeenCalledWith(clickDest);
+    expect(createdGains[1].connect).toHaveBeenCalledWith(guideDest);
+
+    cueHandle.stop();
+    expect(createdOscs[0].stop).toHaveBeenCalled();
+    expect(createdOscs[1].stop).toHaveBeenCalled();
+    vi.advanceTimersByTime(2000);
     expect(createdOscs).toHaveLength(2);
   });
 });

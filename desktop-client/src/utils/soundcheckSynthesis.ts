@@ -1,4 +1,4 @@
-export type TestSignalType = 'tone' | 'click' | 'pink' | 'sweep' | 'cal_minus18';
+export type TestSignalType = 'tone' | 'click' | 'pink' | 'sweep' | 'cal_minus18' | 'sub_55';
 
 export interface SignalGeneratorOptions {
   /** 1-based channel number used when announcing acoustic ID pips in Walk-Test */
@@ -24,7 +24,7 @@ function scheduleChannelIdPips(
   channelNumber: number,
   trackSource: (node: AudioScheduledSourceNode, associatedNode?: AudioNode) => void
 ): number {
-  const safeCh = Math.max(1, Math.min(16, channelNumber));
+  const safeCh = Math.max(1, Math.min(32, channelNumber));
   const groupsOfFour = Math.floor((safeCh - 1) / 4);
   const remainderPips = ((safeCh - 1) % 4) + 1;
 
@@ -141,6 +141,31 @@ export function startTestSignalGenerator(
       return;
     }
 
+    if (signalType === 'sub_55') {
+      const fireSubPulse = () => {
+        if (stopped || !options.isActive() || ctx.state !== 'running') return;
+        const now = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const env = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(55, now);
+
+        env.gain.setValueAtTime(0.0001, now);
+        env.gain.linearRampToValueAtTime(0.5, now + 0.025);
+        env.gain.setValueAtTime(0.5, now + 0.22);
+        env.gain.exponentialRampToValueAtTime(0.0001, now + 0.52);
+
+        osc.connect(env);
+        env.connect(destNode);
+        trackSource(osc, env);
+        osc.start(now);
+        osc.stop(now + 0.54);
+      };
+      fireSubPulse();
+      intervalId = window.setInterval(fireSubPulse, 850);
+      return;
+    }
+
     if (signalType === 'sweep') {
       const fireSweep = () => {
         if (stopped || !options.isActive() || ctx.state !== 'running') return;
@@ -221,6 +246,99 @@ export function startTestSignalGenerator(
         window.clearTimeout(delayTimerId);
         delayTimerId = null;
       }
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+      liveSources.forEach((src) => {
+        try { src.stop(); } catch {}
+        try { src.disconnect(); } catch {}
+      });
+      liveSources.clear();
+      extraNodes.forEach((n) => {
+        try { n.disconnect(); } catch {}
+      });
+      extraNodes.clear();
+    },
+  };
+}
+
+/**
+ * Generador CUE Estéreo Independiente para Prueba Anti-Fuga:
+ * Envía metrónomo Click (1200/800 Hz) estrictamente a CUE L (`clickDestNode`)
+ * y señal de referencia de Voz Guía (arpegio vocal) estrictamente a CUE R (`guideDestNode`),
+ * permitiendo validar tanto el balance Click↔Guía como tono CUE y aislamiento respecto al PA.
+ */
+export function startCueStereoTestGenerator(
+  ctx: AudioContext,
+  clickDestNode: AudioNode,
+  guideDestNode: AudioNode,
+  options: { isActive: () => boolean }
+): SignalGeneratorHandle {
+  const liveSources = new Set<AudioScheduledSourceNode>();
+  const extraNodes = new Set<AudioNode>();
+  let intervalId: number | null = null;
+  let stopped = false;
+  let beatStep = 0;
+
+  const trackSource = (node: AudioScheduledSourceNode, associatedNode?: AudioNode) => {
+    liveSources.add(node);
+    if (associatedNode) extraNodes.add(associatedNode);
+    node.onended = () => {
+      liveSources.delete(node);
+      try { node.disconnect(); } catch {}
+      if (associatedNode) {
+        extraNodes.delete(associatedNode);
+        try { associatedNode.disconnect(); } catch {}
+      }
+    };
+  };
+
+  const fireBeat = () => {
+    if (stopped || !options.isActive() || ctx.state !== 'running') return;
+    const now = ctx.currentTime;
+    const stepInBar = beatStep % 4;
+    const isDownbeat = stepInBar === 0;
+
+    // Canal L: Click discreto (1200 Hz en pulso 1, 800 Hz en 2-4)
+    const clickOsc = ctx.createOscillator();
+    const clickEnv = ctx.createGain();
+    clickOsc.type = 'sine';
+    clickOsc.frequency.setValueAtTime(isDownbeat ? 1200 : 800, now);
+    clickEnv.gain.setValueAtTime(0.0001, now);
+    clickEnv.gain.exponentialRampToValueAtTime(isDownbeat ? 0.65 : 0.42, now + 0.004);
+    clickEnv.gain.exponentialRampToValueAtTime(0.0001, now + 0.065);
+    clickOsc.connect(clickEnv);
+    clickEnv.connect(clickDestNode);
+    trackSource(clickOsc, clickEnv);
+    clickOsc.start(now);
+    clickOsc.stop(now + 0.075);
+
+    // Canal R: Motivo melódico de referencia para Voz Guía en pulsos 1 y 3
+    if (stepInBar === 0 || stepInBar === 2) {
+      const guideOsc = ctx.createOscillator();
+      const guideEnv = ctx.createGain();
+      guideOsc.type = 'triangle';
+      guideOsc.frequency.setValueAtTime(stepInBar === 0 ? 659.25 : 880, now);
+      guideEnv.gain.setValueAtTime(0.0001, now);
+      guideEnv.gain.linearRampToValueAtTime(0.38, now + 0.015);
+      guideEnv.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
+      guideOsc.connect(guideEnv);
+      guideEnv.connect(guideDestNode);
+      trackSource(guideOsc, guideEnv);
+      guideOsc.start(now);
+      guideOsc.stop(now + 0.26);
+    }
+
+    beatStep++;
+  };
+
+  fireBeat();
+  intervalId = window.setInterval(fireBeat, 500);
+
+  return {
+    stop: () => {
+      stopped = true;
       if (intervalId !== null) {
         window.clearInterval(intervalId);
         intervalId = null;
