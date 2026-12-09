@@ -98,8 +98,10 @@ import {
   type SongArrangementConfig,
   assembleArrangedAudioBuffer,
   compileLiveArrangement,
-  ensureSectionsHaveStableIds,
+  computeArrangementSignature,
   hasActiveLiveArrangement,
+  mergeArrangementIntoPrompterData,
+  reconcileIncomingPrompterWithLocalArrangement,
   resolveSourceMusicDurationSec,
 } from '../utils/arrangementEngine';
 import {
@@ -246,12 +248,60 @@ function LiveConcertConsole() {
   const [isSavingArrangement, setIsSavingArrangement] = useState(false);
   const [rawSourceMusicDurBySongId, setRawSourceMusicDurBySongId] = useState<Record<string, number>>({});
   const rawSourceMusicDurBySongIdRef = useRef<Record<string, number>>({});
+  const unsavedArrangementSongIdsRef = useRef<Set<string>>(new Set());
+  const pendingCloudArrangementBySongIdRef = useRef<Record<string, SongArrangementConfig>>({});
+  const arrangementSaveRevRef = useRef<number>(0);
   useEffect(() => {
     rawSourceMusicDurBySongIdRef.current = rawSourceMusicDurBySongId;
   }, [rawSourceMusicDurBySongId]);
 
   useEffect(() => {
-    const handleOnline = () => setIsOnline(true);
+    const handleOnline = () => {
+      setIsOnline(true);
+      const pendingEntries = Object.entries(pendingCloudArrangementBySongIdRef.current);
+      if (pendingEntries.length === 0) return;
+
+      void (async () => {
+        for (const [songId, pendingConfig] of pendingEntries) {
+          try {
+            const localSong =
+              songsRef.current.find((s) => s.id === songId) ||
+              (currentSongRef.current?.id === songId ? currentSongRef.current : null);
+            const { data: remoteRow, error: fetchErr } = await supabase
+              .from('songs')
+              .select('prompter_data')
+              .eq('id', songId)
+              .single();
+            const { mergedPrompterData } = mergeArrangementIntoPrompterData({
+              localPrompterData: localSong?.prompter_data,
+              remotePrompterData: !fetchErr && remoteRow ? remoteRow.prompter_data : null,
+              nextArrangement: pendingConfig,
+              sourceMusicDurationSec: pendingConfig.sourceMusicDurationSec,
+              nowIso: pendingConfig.updatedAt,
+            });
+            const { error: updateErr } = await supabase
+              .from('songs')
+              .update({ prompter_data: mergedPrompterData })
+              .eq('id', songId);
+            if (!updateErr) {
+              delete pendingCloudArrangementBySongIdRef.current[songId];
+              unsavedArrangementSongIdsRef.current.delete(songId);
+              if (localSong) {
+                const syncedSong = { ...localSong, prompter_data: mergedPrompterData };
+                if (currentSongRef.current?.id === songId) {
+                  currentSongRef.current = syncedSong;
+                }
+                const nextList = songsRef.current.map((s) => (s.id === songId ? syncedSong : s));
+                songsRef.current = nextList;
+                moduleLiveConcertSnapshot.songs = nextList;
+                setSongs(nextList);
+                void upsertSingleLiveSongInBunker(syncedSong);
+              }
+            }
+          } catch {}
+        }
+      })();
+    };
     const handleOffline = () => setIsOnline(false);
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
@@ -473,15 +523,7 @@ function LiveConcertConsole() {
   const [isVamping, setIsVamping] = useState<boolean>(false);
   const vampRangeRef = useRef<{ active: boolean; start: number; end: number }>({ active: false, start: 0, end: 0 });
 
-  const [playbackMode, setPlaybackMode] = useState<'LIVE' | 'REHEARSAL'>(() => {
-    try {
-      return sessionStorage.getItem('tandu_live_playback_mode') === 'REHEARSAL'
-        ? 'REHEARSAL'
-        : 'LIVE';
-    } catch {
-      return 'LIVE';
-    }
-  });
+  const [playbackMode, setPlaybackMode] = useState<'LIVE' | 'REHEARSAL'>('REHEARSAL');
   const playbackModeRef = useRef<'LIVE' | 'REHEARSAL'>(playbackMode);
   useEffect(() => {
     playbackModeRef.current = playbackMode;
@@ -527,6 +569,9 @@ function LiveConcertConsole() {
     MODULE_PC_RAM_AUDIO_CACHE
   );
   const projectorSyncClockRef = useRef<(overrideVisualSec?: number) => void>(() => {});
+  const projectorSyncFullRef = useRef<
+    (kind?: 'PROJECTOR_FULL_STATE' | 'PROJECTOR_LOAD_SONG') => void
+  >(() => {});
 
   // Network Sync (Para In-Ears de Práctica MP3 por Wi-Fi)
   const [broadcastEnabled, setBroadcastEnabled] = useState(false);
@@ -1695,24 +1740,54 @@ function LiveConcertConsole() {
 
       if (error) throw error;
       if (data) {
-        const prevMatch = songsRef.current.find((s) => s.id === songId) || (currentSongRef.current?.id === songId ? currentSongRef.current : null);
-        const mergedUpdatedSong = prevMatch ? { ...prevMatch, ...data } : data;
+        const prevMatch =
+          songsRef.current.find((s) => s.id === songId) ||
+          (currentSongRef.current?.id === songId ? currentSongRef.current : null);
+        const preserveLocal =
+          unsavedArrangementSongIdsRef.current.has(songId) ||
+          Boolean(pendingCloudArrangementBySongIdRef.current[songId]);
+        const reconciledPd = reconcileIncomingPrompterWithLocalArrangement({
+          localPrompterData: prevMatch?.prompter_data,
+          incomingPrompterData: data.prompter_data,
+          preserveUnsavedLocalArrangement: preserveLocal,
+        });
+        const mergedUpdatedSong = prevMatch
+          ? { ...prevMatch, ...data, prompter_data: reconciledPd }
+          : { ...data, prompter_data: reconciledPd };
+
+        if (currentSongRef.current?.id === songId) {
+          currentSongRef.current = mergedUpdatedSong;
+        }
+        const nextList = songsRef.current.map((s) => (s.id === songId ? mergedUpdatedSong : s));
+        songsRef.current = nextList;
+        moduleLiveConcertSnapshot.songs = nextList;
+        setSongs(nextList);
         void upsertSingleLiveSongInBunker(mergedUpdatedSong);
-        setSongs((prevSongs) =>
-          prevSongs.map((s) => (s.id === songId ? { ...s, ...data } : s))
-        );
+
         if (mergedUpdatedSong && currentSongRef.current?.id === songId) {
           const urlsChanged =
             mergedUpdatedSong.foh_mix_url !== prevMatch?.foh_mix_url ||
             mergedUpdatedSong.cue_mix_url !== prevMatch?.cue_mix_url ||
             mergedUpdatedSong.foh_mobile_url !== prevMatch?.foh_mobile_url ||
             mergedUpdatedSong.cue_mobile_url !== prevMatch?.cue_mobile_url;
-          if (!urlsChanged) {
+          const prevArrSig = computeArrangementSignature(
+            prevMatch?.prompter_data?.arrangement,
+            prevMatch?.prompter_data?.sections
+          );
+          const nextArrSig = computeArrangementSignature(
+            reconciledPd?.arrangement,
+            reconciledPd?.sections
+          );
+          if (!urlsChanged && prevArrSig !== nextArrSig && !isPlayingRef.current) {
+            void loadSongAudio(mergedUpdatedSong, false);
+          } else if (!urlsChanged) {
             void refreshActiveCueInRam(mergedUpdatedSong);
           }
         }
-        setSyncFeedback('¡Letras sincronizadas!');
-        setTimeout(() => setSyncFeedback(null), 2500);
+        if (!silent) {
+          setSyncFeedback('¡Letras sincronizadas!');
+          setTimeout(() => setSyncFeedback(null), 2500);
+        }
       }
     } catch (err: any) {
       console.warn('[LiveConcert] Error refreshing song data:', err);
@@ -1743,11 +1818,21 @@ function LiveConcertConsole() {
             prefetchedSongRef.current = null;
           }
         }
-        const prevMatch = songsRef.current.find((s) => s.id === songId) || (currentSongRef.current?.id === songId ? currentSongRef.current : null);
+        const prevMatch =
+          songsRef.current.find((s) => s.id === songId) ||
+          (currentSongRef.current?.id === songId ? currentSongRef.current : null);
+        const preserveLocal =
+          unsavedArrangementSongIdsRef.current.has(songId) ||
+          Boolean(pendingCloudArrangementBySongIdRef.current[songId]);
+        const reconciledPd = reconcileIncomingPrompterWithLocalArrangement({
+          localPrompterData: prevMatch?.prompter_data,
+          incomingPrompterData: incomingData || prevMatch?.prompter_data,
+          preserveUnsavedLocalArrangement: preserveLocal,
+        });
         const updatedSongForCue = prevMatch
           ? {
               ...prevMatch,
-              prompter_data: incomingData || prevMatch.prompter_data,
+              prompter_data: reconciledPd,
               ...(event.data.foh_mix_url ? { foh_mix_url: event.data.foh_mix_url } : {}),
               ...(event.data.cue_mix_url ? { cue_mix_url: event.data.cue_mix_url } : {}),
               ...(event.data.foh_mobile_url ? { foh_mobile_url: event.data.foh_mobile_url } : {}),
@@ -1755,24 +1840,32 @@ function LiveConcertConsole() {
             }
           : null;
         if (updatedSongForCue) {
+          if (currentSongRef.current?.id === songId) {
+            currentSongRef.current = updatedSongForCue;
+          }
           void upsertSingleLiveSongInBunker(updatedSongForCue);
         }
-        setSongs((prevSongs) =>
-          prevSongs.map((s) =>
-            s.id === songId
-              ? {
-                  ...s,
-                  prompter_data: incomingData || s.prompter_data,
-                  ...(event.data.foh_mix_url ? { foh_mix_url: event.data.foh_mix_url } : {}),
-                  ...(event.data.cue_mix_url ? { cue_mix_url: event.data.cue_mix_url } : {}),
-                  ...(event.data.foh_mobile_url ? { foh_mobile_url: event.data.foh_mobile_url } : {}),
-                  ...(event.data.cue_mobile_url ? { cue_mobile_url: event.data.cue_mobile_url } : {}),
-                }
-              : s
-          )
+        const nextList = songsRef.current.map((s) =>
+          s.id === songId && updatedSongForCue ? updatedSongForCue : s
         );
+        songsRef.current = nextList;
+        moduleLiveConcertSnapshot.songs = nextList;
+        setSongs(nextList);
+
         if (msgType === 'PROMPTER_UPDATED' && updatedSongForCue && currentSongRef.current?.id === songId) {
-          void refreshActiveCueInRam(updatedSongForCue);
+          const prevArrSig = computeArrangementSignature(
+            prevMatch?.prompter_data?.arrangement,
+            prevMatch?.prompter_data?.sections
+          );
+          const nextArrSig = computeArrangementSignature(
+            reconciledPd?.arrangement,
+            reconciledPd?.sections
+          );
+          if (prevArrSig !== nextArrSig && !isPlayingRef.current) {
+            void loadSongAudio(updatedSongForCue, false);
+          } else {
+            void refreshActiveCueInRam(updatedSongForCue);
+          }
         }
         setSyncFeedback(
           msgType === 'LIVE_MIX_EXPORTED'
@@ -1804,11 +1897,21 @@ function LiveConcertConsole() {
             if (prefetchedSongRef.current?.songId === updated.id) {
               prefetchedSongRef.current = null;
             }
-            const prevMatch = songsRef.current.find((s) => s.id === updated.id) || (currentSongRef.current?.id === updated.id ? currentSongRef.current : null);
+            const prevMatch =
+              songsRef.current.find((s) => s.id === updated.id) ||
+              (currentSongRef.current?.id === updated.id ? currentSongRef.current : null);
+            const preserveLocal =
+              unsavedArrangementSongIdsRef.current.has(updated.id) ||
+              Boolean(pendingCloudArrangementBySongIdRef.current[updated.id]);
+            const reconciledPd = reconcileIncomingPrompterWithLocalArrangement({
+              localPrompterData: prevMatch?.prompter_data,
+              incomingPrompterData: updated.prompter_data || prevMatch?.prompter_data,
+              preserveUnsavedLocalArrangement: preserveLocal,
+            });
             const updatedSongForCue = prevMatch
               ? {
                   ...prevMatch,
-                  prompter_data: updated.prompter_data || prevMatch.prompter_data,
+                  prompter_data: reconciledPd,
                   title: updated.title || prevMatch.title,
                   ...(updated.foh_mix_url ? { foh_mix_url: updated.foh_mix_url } : {}),
                   ...(updated.cue_mix_url ? { cue_mix_url: updated.cue_mix_url } : {}),
@@ -1817,30 +1920,35 @@ function LiveConcertConsole() {
                 }
               : null;
             if (updatedSongForCue) {
+              if (currentSongRef.current?.id === updated.id) {
+                currentSongRef.current = updatedSongForCue;
+              }
               void upsertSingleLiveSongInBunker(updatedSongForCue);
             }
-            setSongs((prevSongs) =>
-              prevSongs.map((s) =>
-                s.id === updated.id
-                  ? {
-                      ...s,
-                      prompter_data: updated.prompter_data || s.prompter_data,
-                      title: updated.title || s.title,
-                      ...(updated.foh_mix_url ? { foh_mix_url: updated.foh_mix_url } : {}),
-                      ...(updated.cue_mix_url ? { cue_mix_url: updated.cue_mix_url } : {}),
-                      ...(updated.foh_mobile_url ? { foh_mobile_url: updated.foh_mobile_url } : {}),
-                      ...(updated.cue_mobile_url ? { cue_mobile_url: updated.cue_mobile_url } : {}),
-                    }
-                  : s
-              )
+            const nextList = songsRef.current.map((s) =>
+              s.id === updated.id && updatedSongForCue ? updatedSongForCue : s
             );
+            songsRef.current = nextList;
+            moduleLiveConcertSnapshot.songs = nextList;
+            setSongs(nextList);
+
             if (updatedSongForCue && currentSongRef.current?.id === updated.id) {
               const urlsChanged =
                 updatedSongForCue.foh_mix_url !== prevMatch?.foh_mix_url ||
                 updatedSongForCue.cue_mix_url !== prevMatch?.cue_mix_url ||
                 updatedSongForCue.foh_mobile_url !== prevMatch?.foh_mobile_url ||
                 updatedSongForCue.cue_mobile_url !== prevMatch?.cue_mobile_url;
-              if (!urlsChanged) {
+              const prevArrSig = computeArrangementSignature(
+                prevMatch?.prompter_data?.arrangement,
+                prevMatch?.prompter_data?.sections
+              );
+              const nextArrSig = computeArrangementSignature(
+                reconciledPd?.arrangement,
+                reconciledPd?.sections
+              );
+              if (!urlsChanged && prevArrSig !== nextArrSig && !isPlayingRef.current) {
+                void loadSongAudio(updatedSongForCue, false);
+              } else if (!urlsChanged) {
                 void refreshActiveCueInRam(updatedSongForCue);
               }
             }
@@ -3509,6 +3617,7 @@ function LiveConcertConsole() {
     enabled: !isProjectorWindow,
   });
   projectorSyncClockRef.current = projectorManager.syncClockNow;
+  projectorSyncFullRef.current = projectorManager.syncFullState;
   const hasSyncedLyricsForDisplay = projectorManager.lyricsReadiness.syncedLines > 0;
   const hasUnplacedLyricsOnly = projectorManager.lyricsReadiness.status === 'unplaced_only';
 
@@ -3678,45 +3787,48 @@ function LiveConcertConsole() {
     async (
       nextConfig: SongArrangementConfig,
       opts?: { persist?: boolean; toastMsg?: string }
-    ) => {
+    ): Promise<{ ok: boolean; persistedCloud: boolean; errorMsg?: string }> => {
       const target = currentSongRef.current;
-      if (!target?.id || isConcertModeRef.current) return;
+      if (!target?.id || isConcertModeRef.current) {
+        return { ok: false, persistedCloud: false };
+      }
 
       pauseRef.current(true);
       setIsVamping(false);
       vampRangeRef.current = { active: false, start: 0, end: 0 };
 
       const nowIso = new Date().toISOString();
-      const stabilizedSections = ensureSectionsHaveStableIds(target.prompter_data?.sections || []);
-      const normalizedConfig: SongArrangementConfig = {
-        ...nextConfig,
-        sourceMusicDurationSec:
-          rawSourceMusicDurBySongIdRef.current[target.id] ||
-          nextConfig.sourceMusicDurationSec ||
-          resolveSourceMusicDurationSec(target),
-        updatedAt: nowIso,
-      };
+      const { mergedPrompterData, normalizedArrangement } = mergeArrangementIntoPrompterData({
+        localPrompterData: target.prompter_data,
+        nextArrangement: nextConfig,
+        sourceMusicDurationSec: rawSourceMusicDurBySongIdRef.current[target.id],
+        nowIso,
+      });
 
       const updatedSong = {
         ...target,
-        prompter_data: {
-          ...(target.prompter_data || {}),
-          sections: stabilizedSections,
-          arrangement: normalizedConfig,
-          sectionsUpdatedAt: nowIso,
-        },
+        prompter_data: mergedPrompterData,
       };
 
       currentSongRef.current = updatedSong;
-      setSongs((prev) => prev.map((s) => (s.id === updatedSong.id ? updatedSong : s)));
+      const nextSongsList = songsRef.current.map((s) =>
+        s.id === updatedSong.id ? updatedSong : s
+      );
+      songsRef.current = nextSongsList;
+      moduleLiveConcertSnapshot.songs = nextSongsList;
+      setSongs(nextSongsList);
+
+      if (!opts?.persist) {
+        arrangementSaveRevRef.current += 1;
+        unsavedArrangementSongIdsRef.current.add(updatedSong.id);
+      } else {
+        setIsSavingArrangement(true);
+      }
 
       // Persistir inmediatamente en Stage Bunker IndexedDB (0ms offline-first)
-      void upsertSingleLiveSongInBunker(updatedSong);
+      await upsertSingleLiveSongInBunker(updatedSong);
 
-      // Re-ensamblar buffer FOH/Stems + Voz Guía predictiva desde RAM (~12ms) sin tocar nube/disco
-      await loadSongAudio(updatedSong, false);
-
-      // Emitir sincronización local entre pestañas
+      // Emitir sincronización local entre pestañas y actualizar Proyector HDMI
       try {
         if (typeof BroadcastChannel !== 'undefined') {
           const bc = new BroadcastChannel('tandu_stage_sync');
@@ -3730,42 +3842,105 @@ function LiveConcertConsole() {
           bc.close();
         }
       } catch {}
+      projectorSyncFullRef.current('PROJECTOR_LOAD_SONG');
 
-      if (opts?.toastMsg) {
-        setSyncFeedback(opts.toastMsg);
-        setTimeout(() => setSyncFeedback(null), 2600);
+      const safeReloadArrangedAudio = async () => {
+        try {
+          await loadSongAudio(updatedSong, false);
+        } catch (audioErr) {
+          console.warn(
+            '[LiveConcert] Audio no re-ensamblado tras cambio de estructura:',
+            audioErr
+          );
+        }
+      };
+
+      if (!opts?.persist) {
+        await safeReloadArrangedAudio();
+        if (opts?.toastMsg) {
+          setSyncFeedback(opts.toastMsg);
+          setTimeout(() => setSyncFeedback(null), 2600);
+        }
+        return { ok: true, persistedCloud: false };
       }
 
-      if (opts?.persist && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-        setIsSavingArrangement(true);
-        try {
-          const { data: remoteRow } = await supabase
+      const saveRev = ++arrangementSaveRevRef.current;
+
+      try {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          pendingCloudArrangementBySongIdRef.current[updatedSong.id] = normalizedArrangement;
+          await safeReloadArrangedAudio();
+          setSyncFeedback(
+            'Estructura guardada en este PC (se sincronizará al volver internet)'
+          );
+          setTimeout(() => setSyncFeedback(null), 3200);
+          return { ok: true, persistedCloud: false };
+        }
+
+        const persistCloudTask = async (): Promise<{
+          ok: boolean;
+          persistedCloud: boolean;
+          errorMsg?: string;
+        }> => {
+          const { data: remoteRow, error: fetchErr } = await supabase
             .from('songs')
             .select('prompter_data')
             .eq('id', updatedSong.id)
             .single();
-          const remotePd = remoteRow?.prompter_data || {};
-          const mergedPrompter = {
-            ...remotePd,
-            sections: ensureSectionsHaveStableIds(remotePd.sections || stabilizedSections),
-            arrangement: normalizedConfig,
-            sectionsUpdatedAt: nowIso,
-          };
-          const { error } = await supabase
+
+          const { mergedPrompterData: cloudMergedPd } = mergeArrangementIntoPrompterData({
+            localPrompterData: updatedSong.prompter_data,
+            remotePrompterData: !fetchErr && remoteRow ? remoteRow.prompter_data : null,
+            nextArrangement: normalizedArrangement,
+            sourceMusicDurationSec: normalizedArrangement.sourceMusicDurationSec,
+            nowIso,
+          });
+
+          const { error: updateErr } = await supabase
             .from('songs')
-            .update({ prompter_data: mergedPrompter })
+            .update({ prompter_data: cloudMergedPd })
             .eq('id', updatedSong.id);
-          if (!error) {
-            const finalMergedSong = { ...updatedSong, prompter_data: mergedPrompter };
-            currentSongRef.current = finalMergedSong;
-            setSongs((prev) => prev.map((s) => (s.id === updatedSong.id ? finalMergedSong : s)));
-            void upsertSingleLiveSongInBunker(finalMergedSong);
+
+          if (updateErr) {
+            pendingCloudArrangementBySongIdRef.current[updatedSong.id] = normalizedArrangement;
+            setSyncFeedback('Guardado en PC · No se pudo sincronizar con la nube');
+            setTimeout(() => setSyncFeedback(null), 3200);
+            return { ok: false, persistedCloud: false, errorMsg: updateErr.message };
           }
-        } catch (err) {
-          console.warn('[LiveConcert] Guardado offline de estructura (sincronización pendiente):', err);
-        } finally {
-          setIsSavingArrangement(false);
-        }
+
+          delete pendingCloudArrangementBySongIdRef.current[updatedSong.id];
+          if (arrangementSaveRevRef.current === saveRev) {
+            unsavedArrangementSongIdsRef.current.delete(updatedSong.id);
+            const latestLocal =
+              songsRef.current.find((s) => s.id === updatedSong.id) || updatedSong;
+            const finalMergedSong = { ...latestLocal, prompter_data: cloudMergedPd };
+            if (currentSongRef.current?.id === updatedSong.id) {
+              currentSongRef.current = finalMergedSong;
+            }
+            const refreshedList = songsRef.current.map((s) =>
+              s.id === updatedSong.id ? finalMergedSong : s
+            );
+            songsRef.current = refreshedList;
+            moduleLiveConcertSnapshot.songs = refreshedList;
+            setSongs(refreshedList);
+            await upsertSingleLiveSongInBunker(finalMergedSong);
+          }
+
+          setSyncFeedback(opts.toastMsg || '¡Estructura guardada en PC y nube!');
+          setTimeout(() => setSyncFeedback(null), 2800);
+          return { ok: true, persistedCloud: true };
+        };
+
+        const [, cloudRes] = await Promise.all([safeReloadArrangedAudio(), persistCloudTask()]);
+        return cloudRes;
+      } catch (err: any) {
+        console.warn('[LiveConcert] Error guardando estructura:', err);
+        pendingCloudArrangementBySongIdRef.current[updatedSong.id] = normalizedArrangement;
+        setSyncFeedback('Guardado en PC · No se pudo sincronizar con la nube');
+        setTimeout(() => setSyncFeedback(null), 3200);
+        return { ok: false, persistedCloud: false, errorMsg: err?.message };
+      } finally {
+        setIsSavingArrangement(false);
       }
     },
     []
@@ -4625,7 +4800,7 @@ function LiveConcertConsole() {
             );
           })()}
 
-          <div className="flex-1 overflow-y-auto p-3 space-y-2 custom-scrollbar">
+          <div className="flex-1 overflow-y-auto p-3 space-y-2 light-stage-scrollbar">
             {songs.map((s, idx) => {
               const songShield = evaluateLiveConcertSongShield(
                 s,
@@ -4960,8 +5135,8 @@ function LiveConcertConsole() {
         <div className="flex-1 bg-white flex flex-col relative overflow-hidden">
           {/* Barra Superior del Escenario: Salto Rápido de Secciones + Selector de Vista + Proyector HDMI */}
           <div className="min-h-[52px] bg-[#EAF2FC] border-b border-[#C4D7F0] px-4 py-2 flex flex-wrap items-center justify-between gap-2.5 z-30 shrink-0">
-            {/* Botonera de Salto Rápido a Secciones (Auto-Wrap en múltiples líneas si es necesario) */}
-            <div className="flex flex-wrap items-center gap-1.5 py-0.5">
+            {/* Botonera de Salto Rápido a Secciones (Auto-Wrap con scroll limpio si hay muchas repeticiones) */}
+            <div className="flex flex-wrap items-center gap-1.5 py-0.5 max-h-[82px] overflow-y-auto light-stage-scrollbar pr-1">
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600 mr-1 shrink-0">
                 Secciones:
               </span>
@@ -5164,7 +5339,7 @@ function LiveConcertConsole() {
             isPlaying={isPlaying}
             isSaving={isSavingArrangement}
             isOnline={isOnline}
-            onApplyArrangement={(nextCfg, opts) => void handleApplyLiveArrangement(nextCfg, opts)}
+            onApplyArrangement={(nextCfg, opts) => handleApplyLiveArrangement(nextCfg, opts)}
             onAuditionSeam={handleAuditionArrangementSeam}
             onJumpToVirtualTime={(vt) => seekTo(vt)}
             onOpenStudioPrompter={() => {
@@ -5175,12 +5350,12 @@ function LiveConcertConsole() {
             }}
           />
 
-          <div className="flex-1 p-4 overflow-hidden flex flex-col relative">
+          <div className="flex-1 p-4 overflow-y-auto overflow-x-hidden light-stage-scrollbar flex flex-col relative">
             {currentSong ? (
               viewMode === 'dual' ? (
-                <div className="h-full w-full flex flex-col gap-3.5 overflow-hidden">
+                <div className="min-h-full w-full grid grid-rows-[minmax(330px,46fr)_minmax(280px,54fr)] gap-3.5">
                   {/* Mitad Superior: Grilla de Compases, Acordes y Voz Guía */}
-                  <div className="h-[46%] w-full rounded-2xl overflow-hidden border border-zinc-200 bg-white">
+                  <div className="h-full min-h-0 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-white">
                     <Prompter
                       currentTime={currentTime}
                       totalDuration={displayMusicDuration > 0 ? displayMusicDuration : undefined}
@@ -5202,7 +5377,7 @@ function LiveConcertConsole() {
                   </div>
                   {/* Mitad Inferior: Proyección de Letras o Aviso Elegante sin Letras */}
                   {hasSyncedLyricsForDisplay ? (
-                    <div className="flex-1 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-black relative">
+                    <div className="h-full min-h-0 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-black relative">
                       <LyricVisualizer
                         currentTime={syncedLyricTime}
                         lyrics={effectivePrompterData?.lyrics || []}
@@ -5219,7 +5394,7 @@ function LiveConcertConsole() {
                       />
                     </div>
                   ) : (
-                    <div className="flex-1 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-white flex flex-col items-center justify-center p-8 text-center relative shadow-xs">
+                    <div className="h-full min-h-0 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-white flex flex-col items-center justify-center p-8 text-center relative shadow-xs">
                       <div className="w-14 h-14 rounded-2xl bg-zinc-100 border border-zinc-200 flex items-center justify-center mb-3 shadow-xs">
                         <Type size={26} className="text-zinc-600" />
                       </div>
@@ -5266,7 +5441,7 @@ function LiveConcertConsole() {
                   )}
                 </div>
               ) : viewMode === 'prompter' ? (
-                <div className="h-full relative z-10 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-white">
+                <div className="h-full min-h-[360px] relative z-10 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-white">
                   <Prompter
                     currentTime={currentTime}
                     totalDuration={displayMusicDuration > 0 ? displayMusicDuration : undefined}
@@ -5287,7 +5462,7 @@ function LiveConcertConsole() {
                   />
                 </div>
               ) : (
-                <div className="h-full relative z-10 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-black">
+                <div className="h-full min-h-[300px] relative z-10 w-full rounded-2xl overflow-hidden border border-zinc-200 bg-black">
                   {hasSyncedLyricsForDisplay ? (
                     <LyricVisualizer
                       currentTime={syncedLyricTime}

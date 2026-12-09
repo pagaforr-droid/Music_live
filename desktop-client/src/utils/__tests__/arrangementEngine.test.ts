@@ -3,6 +3,8 @@ import {
   assembleArrangedAudioBuffer,
   compileLiveArrangement,
   computeArrangementSignature,
+  mergeArrangementIntoPrompterData,
+  reconcileIncomingPrompterWithLocalArrangement,
   resolveSourceSectionRegions,
 } from '../arrangementEngine';
 import {
@@ -406,5 +408,84 @@ describe('arrangementEngine — Non-Destructive Live Stage Section Sequencer', (
     expect(step2IntroRep.sourceStartSec).toBeCloseTo(0.6, 4);
     expect(step2IntroRep.sourceEndSec).toBeCloseTo(8.6, 4);
     expect(step2IntroRep.durationSec).toBeCloseTo(8.0, 4);
+  });
+
+  it('7. mergeArrangementIntoPrompterData preserves chords, lyrics, bpm, beatTimes & liveMixMeta even when remotePrompterData is null or empty', () => {
+    const localPd = buildScenarioPrompterData(false);
+    const partialLocalPd = {
+      ...localPd,
+      beatTimes: [0, 0.5, 1.0, 1.5],
+      background: { type: 'obsidian-red', pulseWithBpm: true },
+      sections: [
+        { name: 'INTRO', time: 0, cueEnabled: true, duration: 8 },
+        { name: 'CORO', time: 8, cueEnabled: true, duration: 8 },
+      ],
+    };
+
+    const nextArrangement = {
+      enabled: true,
+      crossfadeMs: 14,
+      steps: [],
+    };
+
+    // Null remote row (e.g. network hiccup or partial SELECT result) must NEVER wipe local data
+    const { mergedPrompterData, normalizedArrangement } = mergeArrangementIntoPrompterData({
+      localPrompterData: partialLocalPd,
+      remotePrompterData: null,
+      nextArrangement,
+      nowIso: '2026-12-09T16:15:00.000Z',
+    });
+
+    expect(mergedPrompterData.bpm).toBe(120);
+    expect(mergedPrompterData.chords).toHaveLength(4);
+    expect(mergedPrompterData.lyrics).toHaveLength(2);
+    expect(mergedPrompterData.beatTimes).toEqual([0, 0.5, 1.0, 1.5]);
+    expect(mergedPrompterData.liveMixMeta.musicDurationSec).toBe(104);
+    expect(mergedPrompterData.background.type).toBe('obsidian-red');
+    expect(mergedPrompterData.sections[0].id).toBeTruthy();
+    expect(normalizedArrangement.steps).toHaveLength(2);
+    expect(normalizedArrangement.updatedAt).toBe('2026-12-09T16:15:00.000Z');
+  });
+
+  it('8. reconcileIncomingPrompterWithLocalArrangement shields unsaved or newer local arrangements while adopting remote lyrics/background', () => {
+    const localWithUnsavedEdit: any = buildScenarioPrompterData(true);
+    localWithUnsavedEdit.arrangement.updatedAt = '2026-12-09T16:20:00.000Z';
+
+    const staleIncomingFromFocus: any = buildScenarioPrompterData(false);
+    staleIncomingFromFocus.arrangement.updatedAt = '2026-12-09T16:10:00.000Z';
+    staleIncomingFromFocus.lyrics = [
+      { id: 'lyr_new', text: 'Letra actualizada en Lyric Studio', startMs: 5000, durationMs: 3000, placed: true },
+    ];
+    staleIncomingFromFocus.background = { type: 'amber-stage', pulseWithBpm: true };
+
+    const protectedResult = reconcileIncomingPrompterWithLocalArrangement({
+      localPrompterData: localWithUnsavedEdit,
+      incomingPrompterData: staleIncomingFromFocus,
+      preserveUnsavedLocalArrangement: true,
+    });
+
+    expect(protectedResult.arrangement.enabled).toBe(true);
+    expect(protectedResult.arrangement.steps).toHaveLength(8);
+    expect(protectedResult.lyrics[0].id).toBe('lyr_new');
+    expect(protectedResult.background.type).toBe('amber-stage');
+
+    // Also protects when local updatedAt is strictly newer even if preserve flag is false
+    const newerTimestampResult = reconcileIncomingPrompterWithLocalArrangement({
+      localPrompterData: localWithUnsavedEdit,
+      incomingPrompterData: staleIncomingFromFocus,
+      preserveUnsavedLocalArrangement: false,
+    });
+    expect(newerTimestampResult.arrangement.enabled).toBe(true);
+    expect(newerTimestampResult.arrangement.steps).toHaveLength(8);
+
+    // Accepts genuinely newer remote save when preserveUnsavedLocalArrangement is false
+    const newerRemote: any = buildScenarioPrompterData(false);
+    newerRemote.arrangement.updatedAt = '2026-12-09T16:25:00.000Z';
+    const acceptedRemote = reconcileIncomingPrompterWithLocalArrangement({
+      localPrompterData: localWithUnsavedEdit,
+      incomingPrompterData: newerRemote,
+      preserveUnsavedLocalArrangement: false,
+    });
+    expect(acceptedRemote.arrangement.enabled).toBe(false);
   });
 });

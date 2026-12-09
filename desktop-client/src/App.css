@@ -234,6 +234,38 @@ body {
   background: #52525b;
 }
 
+/* High-Visibility Stage Scrollbar for Light Consoles & Live Arrangement Strips */
+.light-stage-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #94a3b8 #f1f5f9;
+}
+
+.light-stage-scrollbar::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+.light-stage-scrollbar::-webkit-scrollbar-track {
+  background: #f1f5f9;
+  border-radius: 9999px;
+}
+
+.light-stage-scrollbar::-webkit-scrollbar-thumb {
+  background: #94a3b8;
+  border: 2px solid #f1f5f9;
+  border-radius: 9999px;
+  min-height: 32px;
+  min-width: 32px;
+}
+
+.light-stage-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #e11d48;
+}
+
+.light-stage-scrollbar::-webkit-scrollbar-thumb:active {
+  background: #be123c;
+}
+
 /* Emil Kowalski Fluid Micro-Interactions */
 button,
 a,

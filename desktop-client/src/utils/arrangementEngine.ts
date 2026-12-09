@@ -952,3 +952,138 @@ export function assembleArrangedAudioBuffer(
 
   return outBuffer;
 }
+
+export interface MergeArrangementIntoPrompterParams {
+  localPrompterData: any;
+  remotePrompterData?: any | null;
+  nextArrangement: SongArrangementConfig;
+  sourceMusicDurationSec?: number;
+  nowIso?: string;
+}
+
+/**
+ * Fusiona de forma no destructiva un arreglo en vivo sobre `prompter_data`,
+ * preservando acordes, letras, BPM, beatTimes y configuraciones existentes aun si
+ * el servidor devuelve un documento parcial o nulo.
+ */
+export function mergeArrangementIntoPrompterData(params: MergeArrangementIntoPrompterParams): {
+  mergedPrompterData: any;
+  normalizedArrangement: SongArrangementConfig;
+} {
+  const nowIso = params.nowIso || new Date().toISOString();
+  const localObj =
+    params.localPrompterData && typeof params.localPrompterData === 'object'
+      ? params.localPrompterData
+      : {};
+  const remoteObj =
+    params.remotePrompterData && typeof params.remotePrompterData === 'object'
+      ? params.remotePrompterData
+      : {};
+
+  const base: any = { ...localObj, ...remoteObj };
+  const rawSections =
+    Array.isArray(base.sections) && base.sections.length > 0
+      ? base.sections
+      : Array.isArray(localObj.sections)
+      ? localObj.sections
+      : [];
+  const stabilizedSections = ensureSectionsHaveStableIds(rawSections);
+
+  const candidateDur =
+    params.sourceMusicDurationSec && params.sourceMusicDurationSec > 0
+      ? params.sourceMusicDurationSec
+      : params.nextArrangement.sourceMusicDurationSec &&
+        params.nextArrangement.sourceMusicDurationSec > 0
+      ? params.nextArrangement.sourceMusicDurationSec
+      : resolveSourceMusicDurationSec({ ...base, sections: stabilizedSections });
+
+  let normalizedSteps = Array.isArray(params.nextArrangement.steps)
+    ? params.nextArrangement.steps
+    : [];
+  if (
+    params.nextArrangement.enabled &&
+    normalizedSteps.length === 0 &&
+    stabilizedSections.length > 0
+  ) {
+    const regions = resolveSourceSectionRegions(
+      { ...base, sections: stabilizedSections },
+      candidateDur
+    );
+    normalizedSteps = createDefaultArrangementSteps(regions);
+  }
+
+  const normalizedArrangement: SongArrangementConfig = {
+    ...params.nextArrangement,
+    steps: normalizedSteps,
+    sourceMusicDurationSec: Number(candidateDur.toFixed(4)),
+    updatedAt: nowIso,
+  };
+
+  const mergedPrompterData = {
+    ...base,
+    sections: stabilizedSections,
+    arrangement: normalizedArrangement,
+    sectionsUpdatedAt: nowIso,
+  };
+
+  return { mergedPrompterData, normalizedArrangement };
+}
+
+export interface ReconcileIncomingPrompterParams {
+  localPrompterData: any;
+  incomingPrompterData: any;
+  preserveUnsavedLocalArrangement: boolean;
+}
+
+/**
+ * Reconcilia `prompter_data` entrante (por focus, Realtime o Sync) sin sobrescribir
+ * un arreglo local sin guardar o más reciente que el remoto, mientras adopta
+ * letras, acordes o fondos actualizados desde Studio.
+ */
+export function reconcileIncomingPrompterWithLocalArrangement(
+  params: ReconcileIncomingPrompterParams
+): any {
+  const localObj =
+    params.localPrompterData && typeof params.localPrompterData === 'object'
+      ? params.localPrompterData
+      : null;
+  const incomingObj =
+    params.incomingPrompterData && typeof params.incomingPrompterData === 'object'
+      ? params.incomingPrompterData
+      : null;
+
+  if (!incomingObj) return localObj;
+  if (!localObj?.arrangement) return incomingObj;
+
+  const localUpdatedRaw =
+    typeof localObj.arrangement.updatedAt === 'string' ? localObj.arrangement.updatedAt : '';
+  const incomingUpdatedRaw =
+    typeof incomingObj?.arrangement?.updatedAt === 'string'
+      ? incomingObj.arrangement.updatedAt
+      : '';
+  const localTs = localUpdatedRaw ? Date.parse(localUpdatedRaw) : NaN;
+  const incomingTs = incomingUpdatedRaw ? Date.parse(incomingUpdatedRaw) : NaN;
+  const localIsNewer =
+    Boolean(localUpdatedRaw) &&
+    (!incomingUpdatedRaw ||
+      (Number.isFinite(localTs) && Number.isFinite(incomingTs)
+        ? localTs > incomingTs
+        : localUpdatedRaw > incomingUpdatedRaw));
+
+  if (params.preserveUnsavedLocalArrangement || localIsNewer) {
+    const candidateSections =
+      Array.isArray(incomingObj.sections) && incomingObj.sections.length > 0
+        ? incomingObj.sections
+        : Array.isArray(localObj.sections)
+        ? localObj.sections
+        : [];
+    return {
+      ...incomingObj,
+      sections: ensureSectionsHaveStableIds(candidateSections),
+      arrangement: localObj.arrangement,
+      sectionsUpdatedAt: localObj.sectionsUpdatedAt || incomingObj.sectionsUpdatedAt,
+    };
+  }
+
+  return incomingObj;
+}

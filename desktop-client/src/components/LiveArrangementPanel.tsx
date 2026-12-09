@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   Check,
+  ChevronLeft,
   ChevronRight,
   Copy,
   Headphones,
@@ -43,7 +45,7 @@ export interface LiveArrangementPanelProps {
   onApplyArrangement: (
     nextConfig: SongArrangementConfig,
     options?: { persist?: boolean; toastMsg?: string }
-  ) => void;
+  ) => Promise<{ ok: boolean; persistedCloud: boolean; errorMsg?: string }> | void;
   onAuditionSeam: (virtualSeamTimeSec: number, barDurationSec: number) => void;
   onJumpToVirtualTime: (virtualTimeSec: number) => void;
   onOpenStudioPrompter: () => void;
@@ -75,13 +77,29 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
   const [redoStack, setRedoStack] = useState<SongArrangementConfig[]>([]);
   const [presetNameDraft, setPresetNameDraft] = useState('');
   const [showPresetForm, setShowPresetForm] = useState(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [saveBanner, setSaveBanner] = useState<'idle' | 'saved_cloud' | 'saved_local' | 'error'>(
+    'idle'
+  );
+  const blocksStripRef = useRef<HTMLDivElement | null>(null);
+  const saveBannerTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setUndoStack([]);
     setRedoStack([]);
     setShowPresetForm(false);
     setPresetNameDraft('');
+    setHasUnsavedChanges(false);
+    setSaveBanner('idle');
   }, [song?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (saveBannerTimerRef.current) {
+        window.clearTimeout(saveBannerTimerRef.current);
+      }
+    };
+  }, []);
 
   if (!isOpen || !song) return null;
 
@@ -114,6 +132,32 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
     updatedAt: storedArrangement.updatedAt,
   };
 
+  const applySaveFeedbackFromResult = (
+    res: { ok: boolean; persistedCloud: boolean; errorMsg?: string } | void
+  ) => {
+    if (saveBannerTimerRef.current) {
+      window.clearTimeout(saveBannerTimerRef.current);
+      saveBannerTimerRef.current = null;
+    }
+    if (!res) {
+      setHasUnsavedChanges(false);
+      return;
+    }
+    if (res.ok && res.persistedCloud) {
+      setHasUnsavedChanges(false);
+      setSaveBanner('saved_cloud');
+      saveBannerTimerRef.current = window.setTimeout(() => {
+        setSaveBanner('idle');
+        saveBannerTimerRef.current = null;
+      }, 3200);
+    } else if (res.ok && !res.persistedCloud) {
+      setHasUnsavedChanges(false);
+      setSaveBanner('saved_local');
+    } else {
+      setSaveBanner('error');
+    }
+  };
+
   const pushNextConfig = (
     nextConfig: SongArrangementConfig,
     opts?: { persist?: boolean; toastMsg?: string; recordUndo?: boolean }
@@ -122,7 +166,11 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
       setUndoStack((prev) => [...prev.slice(-29), currentArrangement]);
       setRedoStack([]);
     }
-    onApplyArrangement(
+    if (opts?.persist !== true) {
+      setHasUnsavedChanges(true);
+      setSaveBanner('idle');
+    }
+    return onApplyArrangement(
       {
         ...nextConfig,
         sourceMusicDurationSec:
@@ -260,6 +308,8 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
     const prev = undoStack[undoStack.length - 1];
     setUndoStack((s) => s.slice(0, -1));
     setRedoStack((r) => [currentArrangement, ...r.slice(0, 29)]);
+    setHasUnsavedChanges(true);
+    setSaveBanner('idle');
     onApplyArrangement(prev, { persist: false });
   };
 
@@ -268,10 +318,22 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
     const next = redoStack[0];
     setRedoStack((r) => r.slice(1));
     setUndoStack((s) => [...s.slice(-29), currentArrangement]);
+    setHasUnsavedChanges(true);
+    setSaveBanner('idle');
     onApplyArrangement(next, { persist: false });
   };
 
-  const handleSavePreset = () => {
+  const handleSaveStructureClick = async () => {
+    const res = await onApplyArrangement(currentArrangement, {
+      persist: true,
+      toastMsg: currentArrangement.enabled
+        ? '¡Estructura en vivo guardada en PC y nube!'
+        : '¡Estructura original (1:1) guardada!',
+    });
+    applySaveFeedbackFromResult(res);
+  };
+
+  const handleSavePreset = async () => {
     const clean = presetNameDraft.trim();
     if (!clean) return;
     const newPreset: ArrangementPreset = {
@@ -282,7 +344,7 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
       updatedAt: new Date().toISOString(),
     };
     const nextPresets = [...(currentArrangement.presets || []), newPreset];
-    pushNextConfig(
+    const res = await pushNextConfig(
       {
         ...currentArrangement,
         enabled: true,
@@ -291,6 +353,7 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
       },
       { persist: true, toastMsg: `Preset "${clean}" guardado` }
     );
+    applySaveFeedbackFromResult(res);
     setPresetNameDraft('');
     setShowPresetForm(false);
   };
@@ -341,7 +404,7 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
   const deltaBars = Math.round(deltaSec / Math.max(0.25, barDurSec));
 
   return (
-    <div className="bg-white border-b border-[#B9D0EE] px-4 py-3 z-20 shrink-0 shadow-[0_6px_22px_rgba(15,23,42,0.08)] space-y-2.5">
+    <div className="bg-white border-b border-[#B9D0EE] px-4 py-3 z-20 shrink-0 shadow-[0_6px_22px_rgba(15,23,42,0.08)] space-y-2.5 max-h-[40vh] overflow-y-auto light-stage-scrollbar">
       {/* Cabecera de Control */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
@@ -493,15 +556,31 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
             </button>
           )}
 
+          {hasUnsavedChanges && !isSaving && (
+            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[9.5px] font-bold">
+              Sin guardar
+            </span>
+          )}
+          {saveBanner === 'saved_cloud' && (
+            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 text-[9.5px] font-bold flex items-center gap-1">
+              <Check size={10} /> Guardado en PC y nube
+            </span>
+          )}
+          {saveBanner === 'saved_local' && (
+            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[9.5px] font-bold flex items-center gap-1">
+              <Check size={10} /> Guardado en PC (pendiente nube)
+            </span>
+          )}
+          {saveBanner === 'error' && (
+            <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 text-[9.5px] font-bold flex items-center gap-1">
+              <AlertCircle size={10} /> Error al guardar en nube (respaldado en PC)
+            </span>
+          )}
+
           <button
             type="button"
             disabled={isSaving || sourceRegions.length === 0}
-            onClick={() =>
-              onApplyArrangement(currentArrangement, {
-                persist: true,
-                toastMsg: '¡Estructura guardada en PC y nube!',
-              })
-            }
+            onClick={() => void handleSaveStructureClick()}
             className="px-3 py-1 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-[10.5px] font-extrabold uppercase tracking-wider flex items-center gap-1.5 shadow-2xs disabled:opacity-40 cursor-pointer"
             title="Guardar estructura en la memoria local del PC (Stage Bunker) y sincronizar con Supabase"
           >
@@ -537,7 +616,41 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
       ) : (
         <>
           {/* Tira de Bloques del Arreglo */}
-          <div className="flex items-stretch gap-1.5 overflow-x-auto pb-1.5 custom-scrollbar">
+          <div className="space-y-1.5">
+            {displaySegments.length > 4 && (
+              <div className="flex items-center justify-between text-[10px] text-zinc-500">
+                <span className="font-mono font-semibold tabular-nums">
+                  {displaySegments.length} bloques en secuencia
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      blocksStripRef.current?.scrollBy({ left: -360, behavior: 'smooth' })
+                    }
+                    className="p-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 border border-zinc-200 text-zinc-700 cursor-pointer"
+                    title="Desplazar secuencia a la izquierda"
+                  >
+                    <ChevronLeft size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      blocksStripRef.current?.scrollBy({ left: 360, behavior: 'smooth' })
+                    }
+                    className="p-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 border border-zinc-200 text-zinc-700 cursor-pointer"
+                    title="Desplazar secuencia a la derecha"
+                  >
+                    <ChevronRight size={12} />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div
+              ref={blocksStripRef}
+              className="flex items-stretch gap-2 overflow-x-auto pb-2 light-stage-scrollbar"
+            >
             {displaySegments.map((seg, idx) => {
               const stStyle = getSectionSolidStyle(seg.baseName);
               const isCurrentPlayingBlock =
@@ -589,7 +702,7 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
                       setDragStepIndex(null);
                       setDragOverIndex(null);
                     }}
-                    className={`min-w-[164px] max-w-[200px] shrink-0 rounded-xl border p-2 transition-all flex flex-col justify-between gap-1.5 bg-zinc-50 cursor-grab active:cursor-grabbing ${
+                    className={`min-w-[190px] max-w-[220px] shrink-0 rounded-xl border p-2 transition-all flex flex-col justify-between gap-1.5 bg-zinc-50 cursor-grab active:cursor-grabbing ${
                       isDropTarget
                         ? 'ring-2 ring-[#e11d48] border-[#e11d48] bg-rose-50/40'
                         : isCurrentPlayingBlock
@@ -712,12 +825,13 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
                 </React.Fragment>
               );
             })}
+            </div>
           </div>
 
           {/* Paleta Rápida de Inserción (1-Clic "Antes del Final") */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-zinc-200/80">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 mr-1">
+          <div className="flex items-center justify-between gap-3 pt-1.5 border-t border-zinc-200/80">
+            <div className="flex items-center gap-1.5 overflow-x-auto light-stage-scrollbar pb-1.5 min-w-0 flex-1">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 mr-1 shrink-0">
                 + Repetir antes del Final:
               </span>
               {sourceRegions.map((reg) => {
@@ -727,7 +841,7 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
                     key={reg.id}
                     type="button"
                     onClick={() => handleInsertStep(reg, 'before_final')}
-                    className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 transition-all cursor-pointer border border-transparent hover:brightness-110 ${st.bg} text-white shadow-2xs`}
+                    className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 transition-all cursor-pointer shrink-0 border border-transparent hover:brightness-110 ${st.bg} text-white shadow-2xs`}
                     title={`Insertar una repetición de "${reg.name}" (${reg.bars}c) justo antes del FINAL`}
                   >
                     <Plus size={10} />
@@ -740,8 +854,8 @@ export const LiveArrangementPanel: React.FC<LiveArrangementPanelProps> = ({
               })}
             </div>
 
-            <span className="text-[10px] text-zinc-500 font-medium">
-              Arrastra bloques o usa <strong>Probar</strong> en cada salto · El audio original en la nube permanece intacto
+            <span className="text-[10px] text-zinc-500 font-medium shrink-0 hidden xl:inline">
+              Arrastra bloques o usa <strong>Probar</strong> en cada salto · Audio intacto
             </span>
           </div>
         </>
