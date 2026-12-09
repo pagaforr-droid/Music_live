@@ -31,13 +31,27 @@ import {
   recomputeDeltasForPreset,
 } from '../engine/SpectralDeltaAnalyzer';
 import { encodeAudioBufferToWav24Bit } from '../engine/Wav24BitEncoder';
-import { applyKickBassSidechainToBassArrays } from '../engine/WebAudioMasteringEngine';
 import {
+  WebAudioMasteringEngine,
+  applyKickBassSidechainToBassArrays,
+  convergeMasteringLimiterDrive,
+  extractCalibrationCompositeData,
+} from '../engine/WebAudioMasteringEngine';
+import {
+  buildMasteringDspGraph,
+  buildPostCompressorStages,
+  buildPreCompressorStages,
+} from '../engine/MasteringGraphBuilder';
+import { createMidSideMatrix } from '../engine/MidSideMatrix';
+import {
+  DEFAULT_MASTERING_SECTION_TOGGLES,
   PRO_PRESETS_CATALOG,
   buildEffectiveDspChain,
   extractSurgicalOverridesFromPreset,
   getPresetById,
+  normalizeSectionToggles,
 } from '../presets/proPresetsCatalog';
+import type { MasteringSectionToggles } from '../types/mastering.types';
 
 function createMockAudioBuffer(
   left: Float32Array,
@@ -603,6 +617,9 @@ describe('Mastering Pro — DSP Core, Limiter, Compressor & Stems Precision Suit
       expect(loaded!.kickBassSidechain).toBe(false);
       expect(loaded!.surgicalOverrides.deHarshnessCutDb).toBe(-1.6);
       expect(loaded!.surgicalOverrides.stereoWidthPct).toBe(122);
+      expect(loaded!.surgicalOverrides.sectionToggles).toEqual(
+        DEFAULT_MASTERING_SECTION_TOGGLES
+      );
     } finally {
       if (hadStorage) {
         g.localStorage = prevStorage;
@@ -610,5 +627,416 @@ describe('Mastering Pro — DSP Core, Limiter, Compressor & Stems Precision Suit
         delete g.localStorage;
       }
     }
+  });
+
+  it('buildEffectiveDspChain toggles every section OFF independently without mutating saved user slider values', () => {
+    const preset = getPresetById(PRO_PRESETS_CATALOG[0].id);
+    const base = extractSurgicalOverridesFromPreset(preset);
+    const customOverrides = {
+      ...base,
+      highPassFreq: 38,
+      monoMakerFreq: 145,
+      midLowPunchDb: 2.6,
+      stereoMudCutDb: -2.4,
+      stereoWidthPct: 132,
+      tapeDrivePct: 40,
+      compressorGlueMixPct: 80,
+      targetLufs: -9.5,
+      resonanceKillerPct: 100,
+      resonanceNotches: [
+        {
+          id: 'line-killer-4200',
+          freqHz: 4200,
+          gainCutDb: -5.0,
+          q: 12,
+          label: 'Test Notch',
+          enabled: true,
+          source: 'ai-detected' as const,
+        },
+      ],
+      customEqBands: base.customEqBands.map((b) =>
+        b.id === 'stereo-de-harsh'
+          ? { ...b, type: 'notch' as BiquadFilterType, enabled: true }
+          : b
+      ),
+      drumLayering: { ...base.drumLayering, enabled: true, kickMix: 0.6 },
+      forensicHumanizer: { ...base.forensicHumanizer, enabled: true },
+    };
+
+    const deltas = {
+      subDeltaDb: 2.0,
+      lowMidDeltaDb: -2.0,
+      presenceDeltaDb: 2.0,
+      airDeltaDb: 2.0,
+    };
+
+    // 1. Turning ONLY EQ OFF disables every EQ band (including custom 'notch' types) and suppresses deltas
+    const eqOffChain = buildEffectiveDspChain(
+      preset,
+      100,
+      {
+        ...customOverrides,
+        sectionToggles: {
+          ...DEFAULT_MASTERING_SECTION_TOGGLES,
+          eqEnabled: false,
+        },
+      },
+      deltas
+    );
+    expect(eqOffChain.sectionToggles?.eqEnabled).toBe(false);
+    expect(eqOffChain.eqBands.every((b) => b.enabled === false && b.gainDb === 0)).toBe(true);
+    // Other sections remain ON
+    expect(eqOffChain.sectionToggles?.compressorEnabled).toBe(true);
+    expect(eqOffChain.sectionToggles?.saturationEnabled).toBe(true);
+    expect(eqOffChain.compressor.parallelMix).toBeGreaterThan(0.7);
+    // Original overrides untouched
+    expect(customOverrides.midLowPunchDb).toBe(2.6);
+
+    // 2. Turning Saturation drive to 0% OR saturationEnabled OFF removes warmthTiltDb & drive
+    const zeroDriveChain = buildEffectiveDspChain(preset, 100, {
+      ...customOverrides,
+      tapeDrivePct: 0,
+    });
+    expect(zeroDriveChain.saturation.drive).toBe(0);
+    expect(zeroDriveChain.saturation.warmthTiltDb).toBe(0);
+    expect(zeroDriveChain.sectionToggles?.saturationEnabled).toBe(false);
+
+    const satOffChain = buildEffectiveDspChain(preset, 100, {
+      ...customOverrides,
+      sectionToggles: {
+        ...DEFAULT_MASTERING_SECTION_TOGGLES,
+        saturationEnabled: false,
+      },
+    });
+    expect(satOffChain.saturation.drive).toBe(0);
+    expect(satOffChain.saturation.warmthTiltDb).toBe(0);
+    expect(satOffChain.sectionToggles?.saturationEnabled).toBe(false);
+
+    // 3. Turning Stereo Imager OFF centers width to 100% / 0 dB while preserving M/S EQ if EQ is ON
+    const stereoOffChain = buildEffectiveDspChain(preset, 100, {
+      ...customOverrides,
+      sectionToggles: {
+        ...DEFAULT_MASTERING_SECTION_TOGGLES,
+        stereoImagerEnabled: false,
+      },
+    });
+    expect(stereoOffChain.sectionToggles?.stereoImagerEnabled).toBe(false);
+    expect(stereoOffChain.stereoWidth.widthPct).toBe(100);
+    expect(stereoOffChain.stereoWidth.sideGainDb).toBe(0);
+    expect(
+      stereoOffChain.eqBands.find((b) => b.id === 'mid-sub-punch')?.gainDb
+    ).toBeCloseTo(2.6, 2);
+
+    // 4. All sections OFF results in complete clean bypass flags
+    const allOffToggles: MasteringSectionToggles = {
+      subsonicHpfEnabled: false,
+      eqEnabled: false,
+      resonanceKillerEnabled: false,
+      stereoImagerEnabled: false,
+      compressorEnabled: false,
+      saturationEnabled: false,
+      limiterEnabled: false,
+    };
+    const allOffChain = buildEffectiveDspChain(
+      preset,
+      100,
+      {
+        ...customOverrides,
+        sectionToggles: allOffToggles,
+        drumLayering: { ...customOverrides.drumLayering, enabled: false },
+        forensicHumanizer: { ...customOverrides.forensicHumanizer, enabled: false },
+      },
+      deltas
+    );
+    expect(allOffChain.sectionToggles).toEqual(allOffToggles);
+    expect(allOffChain.eqBands.every((b) => !b.enabled && b.gainDb === 0)).toBe(true);
+    expect(allOffChain.resonanceNotches?.every((n) => !n.enabled && n.gainCutDb === 0)).toBe(true);
+    expect(allOffChain.compressor.parallelMix).toBe(0);
+    expect(allOffChain.saturation.drive).toBe(0);
+    expect(allOffChain.saturation.warmthTiltDb).toBe(0);
+    expect(allOffChain.forensicHumanizer?.enabled).toBe(false);
+    expect(allOffChain.drumLayering?.enabled).toBe(false);
+  });
+
+  it('DSP Graph & MidSideMatrix enforce true dry bypass gates per stage and instant setValueAtTime in Offline mode (t=0)', () => {
+    const createMockAudioParam = (initVal = 0) => {
+      const param = {
+        value: initVal,
+        setAtTimeCalls: [] as Array<{ val: number; time: number }>,
+        targetAtTimeCalls: [] as Array<{ val: number; time: number; tc: number }>,
+        setValueAtTime(v: number, t: number) {
+          param.value = v;
+          param.setAtTimeCalls.push({ val: v, time: t });
+        },
+        setTargetAtTime(v: number, t: number, tc: number) {
+          param.value = v;
+          param.targetAtTimeCalls.push({ val: v, time: t, tc });
+        },
+        linearRampToValueAtTime(v: number) {
+          param.value = v;
+        },
+        cancelScheduledValues() {},
+      };
+      return param;
+    };
+
+    const createMockCtx = (currentTime: number) => {
+      const mockCtx = {
+        currentTime,
+        sampleRate: 48000,
+        createGain: () => ({
+          gain: createMockAudioParam(1.0),
+          channelCount: 2,
+          channelCountMode: 'max',
+          channelInterpretation: 'speakers',
+          connect: () => {},
+          disconnect: () => {},
+        }),
+        createBiquadFilter: () => ({
+          type: 'peaking',
+          frequency: createMockAudioParam(350),
+          Q: createMockAudioParam(1),
+          gain: createMockAudioParam(0),
+          channelCount: 2,
+          channelCountMode: 'max',
+          channelInterpretation: 'speakers',
+          connect: () => {},
+          disconnect: () => {},
+        }),
+        createChannelSplitter: () => ({
+          channelCount: 2,
+          channelCountMode: 'explicit',
+          connect: () => {},
+          disconnect: () => {},
+        }),
+        createChannelMerger: () => ({
+          channelCount: 2,
+          channelCountMode: 'explicit',
+          connect: () => {},
+          disconnect: () => {},
+        }),
+        createWaveShaper: () => ({
+          curve: null,
+          oversample: 'none',
+          connect: () => {},
+          disconnect: () => {},
+        }),
+        createDelay: () => ({
+          delayTime: createMockAudioParam(0),
+          connect: () => {},
+          disconnect: () => {},
+        }),
+        createOscillator: () => ({
+          type: 'sine',
+          frequency: createMockAudioParam(440),
+          connect: () => {},
+          disconnect: () => {},
+          start: () => {},
+          stop: () => {},
+        }),
+        createConvolver: () => ({
+          buffer: null,
+          normalize: true,
+          connect: () => {},
+          disconnect: () => {},
+        }),
+        createBuffer: (ch: number, len: number, sr: number) => {
+          const chans = Array.from({ length: ch }, () => new Float32Array(len));
+          return {
+            sampleRate: sr,
+            length: len,
+            duration: len / sr,
+            numberOfChannels: ch,
+            getChannelData: (c: number) => chans[c] ?? chans[0],
+            copyToChannel: (src: Float32Array, c: number) => {
+              (chans[c] ?? chans[0]).set(src);
+            },
+          };
+        },
+        createBufferSource: () => ({
+          buffer: null,
+          loop: false,
+          playbackRate: createMockAudioParam(1),
+          onended: null,
+          connect: () => {},
+          disconnect: () => {},
+          start: () => {},
+          stop: () => {},
+        }),
+        createDynamicsCompressor: () => ({
+          threshold: createMockAudioParam(-24),
+          knee: createMockAudioParam(30),
+          ratio: createMockAudioParam(12),
+          attack: createMockAudioParam(0.003),
+          release: createMockAudioParam(0.25),
+          connect: () => {},
+          disconnect: () => {},
+        }),
+      };
+      return mockCtx as unknown as BaseAudioContext;
+    };
+
+    const preset = getPresetById(PRO_PRESETS_CATALOG[0].id);
+    const baseOverrides = extractSurgicalOverridesFromPreset(preset);
+
+    // Test Offline context (currentTime === 0) uses exact setValueAtTime(..., 0)
+    const offlineCtx = createMockCtx(0);
+    const chainAllActive = buildEffectiveDspChain(preset, 100, baseOverrides);
+    const graph = buildMasteringDspGraph(offlineCtx, chainAllActive, 3.0);
+
+    // Check Mid/Side routing when Stereo Imager OFF but M/S EQ ON:
+    // Matrix stays ON so Mid/Side EQ bands still filter, while Mono Maker Side HPF is bypassed!
+    const chainStereoOffEqOn = buildEffectiveDspChain(preset, 100, {
+      ...baseOverrides,
+      stereoWidthPct: 145,
+      monoMakerFreq: 160,
+      midLowPunchDb: 3.0,
+      sectionToggles: {
+        ...DEFAULT_MASTERING_SECTION_TOGGLES,
+        stereoImagerEnabled: false,
+        eqEnabled: true,
+      },
+    });
+    graph.applyDspChain(chainStereoOffEqOn, 3.0, 0);
+    expect(graph.midSideMatrix.msMatrixWetGain.gain.value).toBe(1);
+    expect(graph.midSideMatrix.msMatrixDryGain.gain.value).toBe(0);
+    expect(graph.midSideMatrix.monoMakerDryGain.gain.value).toBe(1);
+    expect(graph.midSideMatrix.monoMakerWetGain.gain.value).toBe(0);
+    expect(graph.midSideMatrix.sideWidthGain.gain.value).toBe(1);
+    expect(
+      graph.midSideMatrix.midBandFilters.get('mid-sub-punch')?.gain.value
+    ).toBeCloseTo(3.0, 2);
+
+    // Check offline instant scheduling (setTargetAtTime was NOT called at now = 0)
+    const dryParam = graph.midSideMatrix.monoMakerDryGain.gain as unknown as {
+      setAtTimeCalls: Array<{ val: number; time: number }>;
+      targetAtTimeCalls: Array<{ val: number; time: number }>;
+    };
+    expect(dryParam.setAtTimeCalls.some((c) => c.val === 1 && c.time === 0)).toBe(true);
+    expect(dryParam.targetAtTimeCalls.length).toBe(0);
+
+    // Check full dry bypass across HPF, Stereo EQ, Line Killer, M/S Matrix, and Saturation 4x
+    const chainAllOff = buildEffectiveDspChain(preset, 100, {
+      ...baseOverrides,
+      tapeDrivePct: 45,
+      resonanceNotches: [
+        {
+          id: 'n1',
+          freqHz: 3500,
+          gainCutDb: -4.0,
+          q: 12,
+          label: '3.5k',
+          enabled: true,
+          source: 'user-clicked',
+        },
+      ],
+      sectionToggles: {
+        subsonicHpfEnabled: false,
+        eqEnabled: false,
+        resonanceKillerEnabled: false,
+        stereoImagerEnabled: false,
+        compressorEnabled: false,
+        saturationEnabled: false,
+        limiterEnabled: false,
+      },
+    });
+    graph.applyDspChain(chainAllOff, 5.0, 0);
+    expect(graph.bypassGates.hpfDryGain.gain.value).toBe(1);
+    expect(graph.bypassGates.hpfWetGain.gain.value).toBe(0);
+    expect(graph.bypassGates.stereoEqDryGain.gain.value).toBe(1);
+    expect(graph.bypassGates.stereoEqWetGain.gain.value).toBe(0);
+    expect(graph.bypassGates.notchDryGain.gain.value).toBe(1);
+    expect(graph.bypassGates.notchWetGain.gain.value).toBe(0);
+    expect(graph.midSideMatrix.msMatrixDryGain.gain.value).toBe(1);
+    expect(graph.midSideMatrix.msMatrixWetGain.gain.value).toBe(0);
+    expect(graph.bypassGates.satDryBypassGain.gain.value).toBe(1);
+    expect(graph.bypassGates.satWetActiveGain.gain.value).toBe(0);
+    graph.dispose();
+
+    // Direct smoke check for individual stage constructors too
+    const msDirect = createMidSideMatrix(offlineCtx, 120, 2.0, chainAllActive.eqBands, false);
+    expect(msDirect.monoMakerDryGain.gain.value).toBe(1);
+    const preDirect = buildPreCompressorStages(offlineCtx, chainAllOff);
+    expect(preDirect.bypassGates.hpfDryGain.gain.value).toBe(1);
+    const postDirect = buildPostCompressorStages(offlineCtx, chainAllOff);
+    expect(postDirect.satDryBypassGain.gain.value).toBe(1);
+    postDirect.dispose();
+  });
+
+  it('convergeMasteringLimiterDrive cleanly bypasses Stage 5 when limiterEnabled=false & matches multi-window live calibration on heterogeneous tracks', () => {
+    const preset = getPresetById(PRO_PRESETS_CATALOG[0].id);
+    const baseOverrides = extractSurgicalOverridesFromPreset(preset);
+    const sr = 48000;
+
+    // 1. Verify Limiter bypass produces 0 dB GR and bit-identical audio
+    const shortLen = sr * 1;
+    const origL = new Float32Array(shortLen);
+    const origR = new Float32Array(shortLen);
+    for (let i = 0; i < shortLen; i++) {
+      const v = 0.25 * Math.sin((2 * Math.PI * 440 * i) / sr);
+      origL[i] = v;
+      origR[i] = v;
+    }
+    const limOffChain = buildEffectiveDspChain(preset, 100, {
+      ...baseOverrides,
+      targetLufs: -8.0,
+      sectionToggles: {
+        ...DEFAULT_MASTERING_SECTION_TOGGLES,
+        limiterEnabled: false,
+      },
+    });
+    const bypassRes = convergeMasteringLimiterDrive(origL, origR, sr, limOffChain);
+    expect(bypassRes.bypassed).toBe(true);
+    expect(bypassRes.driveDb).toBe(0);
+    expect(bypassRes.limiterStats.maxGainReductionDb).toBe(0);
+    expect(bypassRes.finalL[1000]).toBe(origL[1000]);
+
+    // 2. Construct a 48s track whose 35% region is a quiet -27 dBFS breakdown, while choruses are louder (~ -13.5 dBFS)
+    const fullSec = 48;
+    const fullLen = sr * fullSec;
+    const trackL = new Float32Array(fullLen);
+    const trackR = new Float32Array(fullLen);
+    for (let i = 0; i < fullLen; i++) {
+      const t = i / sr;
+      // Quiet breakdown precisely around 14s..21s (centered near 35% = 16.8s!)
+      const isQuietBreakdown = t >= 13.5 && t <= 21.5;
+      const amp = isQuietBreakdown ? 0.045 : 0.28;
+      const s =
+        amp *
+        (0.65 * Math.sin(2 * Math.PI * 110 * t) +
+          0.35 * Math.sin(2 * Math.PI * 1200 * t));
+      trackL[i] = s;
+      trackR[i] = s;
+    }
+
+    const limOnChain = buildEffectiveDspChain(preset, 100, {
+      ...baseOverrides,
+      targetLufs: -11.0,
+      ceilingDbTp: -1.0,
+    });
+
+    const composite = extractCalibrationCompositeData(trackL, trackR, sr, [
+      { timeSec: 5.0, type: 'kick', velocity: 0.9 },
+      { timeSec: 17.0, type: 'snare', velocity: 0.8 },
+    ]);
+    const exportConv = convergeMasteringLimiterDrive(trackL, trackR, sr, limOnChain);
+    const liveCompConv = convergeMasteringLimiterDrive(
+      composite.left,
+      composite.right,
+      sr,
+      limOnChain
+    );
+
+    // Multi-window live calibration drive stays tightly aligned with full-track export (within 0.6 dB),
+    // instead of blowing up +10 dB from the quiet 35% breakdown!
+    expect(Math.abs(liveCompConv.driveDb - exportConv.driveDb)).toBeLessThan(0.6);
+    expect(exportConv.finalStats.integratedLufs).toBeCloseTo(-11.0, 0);
+    expect(exportConv.limiterStats.finalTruePeakDbTp).toBeLessThanOrEqual(-0.99);
+
+    // Legacy normalization check
+    const partialNorm = normalizeSectionToggles({ eqEnabled: false });
+    expect(partialNorm.eqEnabled).toBe(false);
+    expect(partialNorm.limiterEnabled).toBe(true);
+    expect(WebAudioMasteringEngine).toBeDefined();
   });
 });

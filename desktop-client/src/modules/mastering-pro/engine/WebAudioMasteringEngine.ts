@@ -33,6 +33,7 @@ import { applyTruePeakLookaheadLimiterOffline } from '../dsp-core/LookaheadLimit
 import {
   computeFullLoudnessReport,
   downmixToStereoArrays,
+  type LoudnessReport,
 } from '../dsp-core/KWeightingLufs';
 import { linearToDbTp, measureTruePeakLinear4x } from '../dsp-core/TruePeakDetector';
 
@@ -59,6 +60,169 @@ interface MeterWorkletSnapshot {
 
 function deepCloneChain(chain: MasteringDspChain): MasteringDspChain {
   return JSON.parse(JSON.stringify(chain)) as MasteringDspChain;
+}
+
+/**
+ * Extracts a representative multi-segment composite waveform across the full track
+ * (6 x 3.5s windows evenly spread across 10%..85% of songs >30s, or full track if <=30s)
+ * so Live Preview limiter drive calibration never gets skewed by a quiet intro/breakdown.
+ */
+export function extractCalibrationCompositeData(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: number,
+  drumHits: DrumHitEvent[] = []
+): {
+  left: Float32Array;
+  right: Float32Array;
+  shiftedHits: DrumHitEvent[];
+} {
+  const totalLen = Math.min(left.length, right.length);
+  if (totalLen === 0) {
+    return {
+      left: new Float32Array(0),
+      right: new Float32Array(0),
+      shiftedHits: [],
+    };
+  }
+
+  const maxFullSec = 30.0;
+  if (totalLen <= Math.floor(maxFullSec * sampleRate)) {
+    return {
+      left: new Float32Array(left.subarray(0, totalLen)),
+      right: new Float32Array(right.subarray(0, totalLen)),
+      shiftedHits: drumHits
+        .filter((h) => h.timeSec >= 0 && h.timeSec <= totalLen / sampleRate)
+        .map((h) => ({ ...h })),
+    };
+  }
+
+  const anchors = [0.1, 0.25, 0.4, 0.55, 0.7, 0.85];
+  const winLen = Math.min(totalLen, Math.max(1024, Math.floor(3.5 * sampleRate)));
+  const fadeSamples = Math.min(Math.floor(0.015 * sampleRate), Math.floor(winLen / 4));
+  const outL = new Float32Array(winLen * anchors.length);
+  const outR = new Float32Array(winLen * anchors.length);
+  const shiftedHits: DrumHitEvent[] = [];
+
+  for (let wIdx = 0; wIdx < anchors.length; wIdx++) {
+    const centerSample = Math.floor(anchors[wIdx] * totalLen);
+    const startSample = Math.max(
+      0,
+      Math.min(totalLen - winLen, centerSample - Math.floor(winLen / 2))
+    );
+    const writeOffset = wIdx * winLen;
+
+    for (let i = 0; i < winLen; i++) {
+      let gain = 1.0;
+      if (i < fadeSamples) {
+        gain = 0.5 * (1 - Math.cos((Math.PI * i) / fadeSamples));
+      } else if (i >= winLen - fadeSamples) {
+        const rem = winLen - 1 - i;
+        gain = 0.5 * (1 - Math.cos((Math.PI * rem) / fadeSamples));
+      }
+      outL[writeOffset + i] = left[startSample + i] * gain;
+      outR[writeOffset + i] = right[startSample + i] * gain;
+    }
+
+    const startSec = startSample / sampleRate;
+    const endSec = (startSample + winLen) / sampleRate;
+    const writeSec = writeOffset / sampleRate;
+    for (const hit of drumHits) {
+      if (hit.timeSec >= startSec && hit.timeSec < endSec) {
+        shiftedHits.push({
+          ...hit,
+          timeSec: writeSec + (hit.timeSec - startSec),
+        });
+      }
+    }
+  }
+
+  return { left: outL, right: outR, shiftedHits };
+}
+
+/**
+ * Unified Stage 5 Lookahead True-Peak Limiter convergence loop shared 1:1
+ * between Live Preview gain calibration and Offline 24-Bit WAV Export!
+ */
+export function convergeMasteringLimiterDrive(
+  pass1L: Float32Array,
+  pass1R: Float32Array,
+  sampleRate: number,
+  chain: MasteringDspChain
+): {
+  driveDb: number;
+  finalL: Float32Array;
+  finalR: Float32Array;
+  pass1Stats: LoudnessReport;
+  finalStats: LoudnessReport;
+  limiterStats: { maxGainReductionDb: number; finalTruePeakDbTp: number };
+  bypassed: boolean;
+} {
+  const pass1Stats = computeFullLoudnessReport([pass1L, pass1R], sampleRate);
+  const limiterActive =
+    (chain.intensityScale ?? 1) > 0.005 &&
+    chain.sectionToggles?.limiterEnabled !== false;
+
+  if (!limiterActive) {
+    const finalL = new Float32Array(pass1L);
+    const finalR = new Float32Array(pass1R);
+    return {
+      driveDb: 0,
+      finalL,
+      finalR,
+      pass1Stats,
+      finalStats: pass1Stats,
+      limiterStats: {
+        maxGainReductionDb: 0,
+        finalTruePeakDbTp: Number(
+          linearToDbTp(measureTruePeakLinear4x(finalL, finalR), -90).toFixed(2)
+        ),
+      },
+      bypassed: true,
+    };
+  }
+
+  const targetLufs = chain.limiter.targetLufs;
+  let driveDb = Math.max(
+    -20,
+    Math.min(28, targetLufs - pass1Stats.integratedLufs)
+  );
+  let finalL = new Float32Array(pass1L);
+  let finalR = new Float32Array(pass1R);
+  let finalLimiterStats = {
+    maxGainReductionDb: 0,
+    finalTruePeakDbTp: pass1Stats.truePeakDbTp,
+  };
+  let finalStats = pass1Stats;
+
+  for (let iter = 0; iter < 4; iter++) {
+    finalL = new Float32Array(pass1L);
+    finalR = new Float32Array(pass1R);
+    finalLimiterStats = applyTruePeakLookaheadLimiterOffline(
+      finalL,
+      finalR,
+      sampleRate,
+      buildLookaheadLimiterParams(chain, driveDb)
+    );
+    finalStats = computeFullLoudnessReport([finalL, finalR], sampleRate);
+
+    const errLu = targetLufs - finalStats.integratedLufs;
+    if (Math.abs(errLu) <= 0.18) break;
+    if (finalLimiterStats.maxGainReductionDb > 10.5 && errLu > 0 && iter > 0) {
+      break;
+    }
+    driveDb = Math.max(-20, Math.min(28, driveDb + errLu * 0.92));
+  }
+
+  return {
+    driveDb: Number(driveDb.toFixed(2)),
+    finalL,
+    finalR,
+    pass1Stats,
+    finalStats,
+    limiterStats: finalLimiterStats,
+    bypassed: false,
+  };
 }
 
 /**
@@ -192,11 +356,19 @@ export class WebAudioMasteringEngine {
       this.ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
       this.setupLiveRoutingGraph(false);
     }
+    if (!this.graphHandles?.compWorkletNode && !this.contextInitPromise) {
+      void this.ensureContextAsync();
+    }
     return this.ctx;
   }
 
   private async ensureContextAsync(): Promise<AudioContext> {
-    if (this.ctx && this.ctx.state !== 'closed' && this.graphHandles?.compWorkletNode) {
+    if (
+      this.ctx &&
+      this.ctx.state !== 'closed' &&
+      this.graphHandles?.compWorkletNode &&
+      this.graphHandles?.limiterWorkletNode
+    ) {
       return this.ctx;
     }
     if (this.contextInitPromise) {
@@ -226,6 +398,11 @@ export class WebAudioMasteringEngine {
   private rebuildLiveRoutingGraph(meteringReady: boolean): void {
     if (!this.ctx) return;
     try {
+      this.sourceNode?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
       this.graphHandles?.dispose();
       this.preAnalyser?.disconnect();
       this.postAnalyser?.disconnect();
@@ -238,6 +415,10 @@ export class WebAudioMasteringEngine {
       // ignore
     }
     this.setupLiveRoutingGraph(meteringReady);
+    if (this.sourceNode && this.preAnalyser && this.graphHandles) {
+      this.sourceNode.connect(this.preAnalyser);
+      this.sourceNode.connect(this.graphHandles.inputNode);
+    }
   }
 
   private setupLiveRoutingGraph(meteringReady: boolean): void {
@@ -370,7 +551,10 @@ export class WebAudioMasteringEngine {
   public computeTargetMakeupGainDb(
     chain: MasteringDspChain = this.activeChain
   ): number {
-    if ((chain.intensityScale ?? 1) <= 0.005) {
+    if (
+      (chain.intensityScale ?? 1) <= 0.005 ||
+      chain.sectionToggles?.limiterEnabled === false
+    ) {
       return 0;
     }
     if (this.calibratedLiveDriveDb !== 0 || this.audioBuffer) {
@@ -460,12 +644,19 @@ export class WebAudioMasteringEngine {
     chain: MasteringDspChain,
     sampleRate: number
   ): number {
-    const lookaheadMs = Math.max(3.5, chain.limiter.lookaheadMs || 5.0);
     const isTrueBypass = (chain.intensityScale ?? 1) <= 0.005;
+    const isLimiterActive =
+      !isTrueBypass &&
+      chain.sectionToggles?.limiterEnabled !== false &&
+      Boolean(this.graphHandles?.limiterWorkletNode);
+    const lookaheadMs = isLimiterActive
+      ? Math.max(3.5, chain.limiter.lookaheadMs || 5.0)
+      : 0;
+    const firDelaySamples = isLimiterActive ? 5 : 0;
     // Stage 4C inserts a stereo-linked 1.2ms tape delay when enabled
     const humanizerTapeDelaySec =
-      !isTrueBypass && chain.forensicHumanizer?.enabled !== false ? 0.0012 : 0;
-    return lookaheadMs / 1000 + 5 / sampleRate + humanizerTapeDelaySec;
+      !isTrueBypass && chain.forensicHumanizer?.enabled === true ? 0.0012 : 0;
+    return lookaheadMs / 1000 + firDelaySamples / sampleRate + humanizerTapeDelaySec;
   }
 
   private normalizeBufferToStereo(ctx: BaseAudioContext, raw: AudioBuffer): AudioBuffer {
@@ -831,8 +1022,9 @@ export class WebAudioMasteringEngine {
     preStages.outputNode.connect(ctx1A.destination);
     src1A.start(0);
 
+    const isTrueBypass = (chain.intensityScale ?? 1) <= 0.005;
     const drumCfg = chain.drumLayering ?? DEFAULT_DRUM_LAYERING_CONFIG;
-    if (drumCfg.enabled && drumHits.length > 0) {
+    if (!isTrueBypass && drumCfg.enabled && drumHits.length > 0) {
       const shiftedHits =
         offsetSec > 0
           ? drumHits
@@ -862,8 +1054,11 @@ export class WebAudioMasteringEngine {
 
     // STAGE 4A: Exact same BusCompressorCore used by Live AudioWorklet!
     let maxCompressorGrDb = 0;
-    const isTrueBypass = (chain.intensityScale ?? 1) <= 0.005;
-    if (!isTrueBypass && chain.compressor.parallelMix > 0.005) {
+    const isCompressorActive =
+      !isTrueBypass &&
+      chain.sectionToggles?.compressorEnabled !== false &&
+      chain.compressor.parallelMix > 0.005;
+    if (isCompressorActive) {
       const compRes = processBusCompressorOffline(
         preCompBuffer.getChannelData(0),
         preCompBuffer.getChannelData(1),
@@ -893,81 +1088,73 @@ export class WebAudioMasteringEngine {
   }
 
   /**
-   * Calibrates the live Maximizer drive on a representative <=8s slice using the exact
-   * same pipeline as Export, so Live playback matches Target LUFS accurately!
+   * Calibrates the live Maximizer drive using a representative multi-window composite
+   * across the whole track and the exact same Stage 1->5 pipeline + 4-iteration LUFS convergence
+   * as Export, so Live playback loudness matches 24-Bit WAV Export 1:1.
    */
   private async runLiveGainCalibration(chain: MasteringDspChain): Promise<void> {
     if (!this.audioBuffer) return;
     if ((chain.intensityScale ?? 1) <= 0.005) {
       this.calibratedLiveDriveDb = 0;
-      this.expectedLiveOutputLufs = this.adaptationReport?.detectedInputLufs ?? -16.5;
+      this.expectedLiveOutputLufs =
+        this.adaptationReport?.detectedInputLufs ?? -16.5;
+      if (this.ctx && this.graphHandles) {
+        this.graphHandles.applyDspChain(
+          this.activeChain,
+          0,
+          this.ctx.currentTime
+        );
+        this.updateAbCrossfadeGains();
+      }
       return;
     }
 
     const seq = ++this.calibrationSeq;
     try {
       const sr = this.audioBuffer.sampleRate;
-      const maxSliceSec = 8.0;
-      const fullDur = this.audioBuffer.duration;
-      const sliceDur = Math.min(fullDur, maxSliceSec);
-      const startSec = fullDur > maxSliceSec ? (fullDur - sliceDur) * 0.35 : 0;
-      const startSample = Math.floor(startSec * sr);
-      const sliceLen = Math.max(1024, Math.floor(sliceDur * sr));
-
-      const tmpCtx = this.ctx ?? new OfflineAudioContext(2, 128, sr);
-      const sliceBuf = tmpCtx.createBuffer(2, sliceLen, sr);
       const lIn = this.audioBuffer.getChannelData(0);
       const rIn =
         this.audioBuffer.numberOfChannels > 1
           ? this.audioBuffer.getChannelData(1)
           : lIn;
-      sliceBuf.copyToChannel(lIn.subarray(startSample, startSample + sliceLen), 0);
-      sliceBuf.copyToChannel(rIn.subarray(startSample, startSample + sliceLen), 1);
+      const composite = extractCalibrationCompositeData(
+        lIn,
+        rIn,
+        sr,
+        this.detectedDrumHits
+      );
+      if (composite.left.length === 0) return;
+
+      const tmpCtx =
+        this.ctx ?? new OfflineAudioContext(2, 128, sr);
+      const compositeBuf = tmpCtx.createBuffer(2, composite.left.length, sr);
+      compositeBuf.copyToChannel(new Float32Array(composite.left), 0);
+      compositeBuf.copyToChannel(new Float32Array(composite.right), 1);
 
       const rate = this.getTargetPlaybackRate(chain);
-      const { buffer: preLimiterSlice } = await this.renderPreLimiterBuffer(
-        sliceBuf,
+      const { buffer: preLimiterComposite } = await this.renderPreLimiterBuffer(
+        compositeBuf,
         chain,
         rate,
-        this.detectedDrumHits,
-        startSec
+        composite.shiftedHits,
+        0
       );
       if (seq !== this.calibrationSeq) return;
 
-      const L = preLimiterSlice.getChannelData(0);
-      const R = preLimiterSlice.getChannelData(1);
-      const preStats = computeFullLoudnessReport([L, R], 48000);
-
-      let driveDb = Math.max(
-        -16,
-        Math.min(20, chain.limiter.targetLufs - preStats.integratedLufs)
-      );
-
-      // Single fast refinement step accounting for limiter reduction
-      const testL = new Float32Array(L);
-      const testR = new Float32Array(R);
-      applyTruePeakLookaheadLimiterOffline(
-        testL,
-        testR,
-        48000,
-        buildLookaheadLimiterParams(chain, driveDb)
-      );
-      const postStats = computeFullLoudnessReport([testL, testR], 48000);
-      const residual = chain.limiter.targetLufs - postStats.integratedLufs;
-      if (Math.abs(residual) > 0.2) {
-        driveDb = Math.max(-16, Math.min(20, driveDb + residual * 0.9));
-      }
+      const L = preLimiterComposite.getChannelData(0);
+      const R = preLimiterComposite.getChannelData(1);
+      const converged = convergeMasteringLimiterDrive(L, R, 48000, chain);
 
       if (seq !== this.calibrationSeq) return;
-      this.calibratedLiveDriveDb = Number(driveDb.toFixed(2));
+      this.calibratedLiveDriveDb = converged.driveDb;
       this.expectedLiveOutputLufs = Number(
-        Math.min(chain.limiter.targetLufs, postStats.integratedLufs + residual * 0.85).toFixed(2)
+        converged.finalStats.integratedLufs.toFixed(2)
       );
 
       if (this.ctx && this.graphHandles) {
         this.graphHandles.applyDspChain(
           this.activeChain,
-          this.calibratedLiveDriveDb,
+          this.computeTargetMakeupGainDb(this.activeChain),
           this.ctx.currentTime
         );
         this.updateAbCrossfadeGains();
@@ -985,6 +1172,7 @@ export class WebAudioMasteringEngine {
   }
 
   public applyDspChain(chain: MasteringDspChain): void {
+    const prevChain = this.activeChain;
     const prevRate = this.activePlaybackRate;
     const nextRate = this.getTargetPlaybackRate(chain);
 
@@ -997,6 +1185,29 @@ export class WebAudioMasteringEngine {
     ) {
       const currentPos = this.getCurrentTimeSec();
       this.startTimestamp = this.ctx.currentTime - currentPos / nextRate;
+    }
+
+    const prevLimiterEnabled =
+      (prevChain.intensityScale ?? 1) > 0.005 &&
+      prevChain.sectionToggles?.limiterEnabled !== false;
+    const nextLimiterEnabled =
+      (chain.intensityScale ?? 1) > 0.005 &&
+      chain.sectionToggles?.limiterEnabled !== false;
+    const lufsDelta = chain.limiter.targetLufs - prevChain.limiter.targetLufs;
+
+    if (!nextLimiterEnabled) {
+      this.calibratedLiveDriveDb = 0;
+    } else if (!prevLimiterEnabled) {
+      const baseInputLufs = this.adaptationReport?.detectedInputLufs ?? -16.5;
+      this.calibratedLiveDriveDb = Math.max(
+        -12,
+        Math.min(16, chain.limiter.targetLufs - baseInputLufs)
+      );
+    } else if (Math.abs(lufsDelta) > 0.05 && this.audioBuffer) {
+      this.calibratedLiveDriveDb = Math.max(
+        -16,
+        Math.min(20, this.calibratedLiveDriveDb + lufsDelta)
+      );
     }
 
     this.activeChain = deepCloneChain(chain);
@@ -1303,6 +1514,7 @@ export class WebAudioMasteringEngine {
     const ctx = await this.ensureContextAsync();
     const name = await this.drumReplacer.loadCustomSample(type, file, ctx);
     this.rescheduleDrumsIfPlaying();
+    this.scheduleLiveGainCalibration(this.activeChain);
     return name;
   }
 
@@ -1313,6 +1525,7 @@ export class WebAudioMasteringEngine {
   ): void {
     this.drumReplacer.setCustomSampleBuffer(type, buffer, name);
     this.rescheduleDrumsIfPlaying();
+    this.scheduleLiveGainCalibration(this.activeChain);
   }
 
   private rescheduleDrumsIfPlaying(): void {
@@ -1339,6 +1552,8 @@ export class WebAudioMasteringEngine {
 
   public clearCustomDrumSample(type: 'kick' | 'snare'): void {
     this.drumReplacer.clearCustomSample(type);
+    this.rescheduleDrumsIfPlaying();
+    this.scheduleLiveGainCalibration(this.activeChain);
   }
 
   public getCustomDrumSampleNames(): {
@@ -1581,54 +1796,36 @@ export class WebAudioMasteringEngine {
 
     const pass1L = pass1Buffer.getChannelData(0);
     const pass1R = pass1Buffer.getChannelData(1);
-    const pass1Stats = computeFullLoudnessReport([pass1L, pass1R], targetSampleRate);
     const inputReportStats = this.adaptationReport;
-    const inputLufs = inputReportStats?.detectedInputLufs ?? pass1Stats.integratedLufs;
-
+    const limiterEnabled =
+      !isTrueBypass && exportChain.sectionToggles?.limiterEnabled !== false;
     const targetLufs = exportChain.limiter.targetLufs;
     const ceilingDbTp = exportChain.limiter.ceilingDbTp;
 
-    let finalL = new Float32Array(pass1L);
-    let finalR = new Float32Array(pass1R);
-    let finalLimiterStats = { maxGainReductionDb: 0, finalTruePeakDbTp: pass1Stats.truePeakDbTp };
-    let finalStats = pass1Stats;
-
-    if (!isTrueBypass) {
+    if (limiterEnabled) {
       onProgress?.(
         `Pasada 2/2: Convergiendo Lookahead Limiter 4x FIR hacia ${targetLufs.toFixed(1)} LUFS (${ceilingDbTp.toFixed(1)} dBTP)...`,
         72
       );
-
-      let driveDb = Math.max(-20, Math.min(28, targetLufs - pass1Stats.integratedLufs));
-
-      for (let iter = 0; iter < 4; iter++) {
-        finalL = new Float32Array(pass1L);
-        finalR = new Float32Array(pass1R);
-        finalLimiterStats = applyTruePeakLookaheadLimiterOffline(
-          finalL,
-          finalR,
-          targetSampleRate,
-          buildLookaheadLimiterParams(exportChain, driveDb)
-        );
-        finalStats = computeFullLoudnessReport([finalL, finalR], targetSampleRate);
-
-        const errLu = targetLufs - finalStats.integratedLufs;
-        if (Math.abs(errLu) <= 0.18) break;
-        // Stop pushing drive if we are already hitting heavy GR ceiling wall (> 10 dB GR) and output stopped rising
-        if (finalLimiterStats.maxGainReductionDb > 10.5 && errLu > 0 && iter > 0) {
-          break;
-        }
-        driveDb = Math.max(-20, Math.min(28, driveDb + errLu * 0.92));
-      }
     } else {
-      // Even in 0% intensity dry bypass, guard against digital > -0.1 dBFS clips cleanly
-      finalLimiterStats = {
-        maxGainReductionDb: 0,
-        finalTruePeakDbTp: Number(
-          linearToDbTp(measureTruePeakLinear4x(finalL, finalR), -90).toFixed(2)
-        ),
-      };
+      onProgress?.(
+        'Pasada 2/2: Limitador en Bypass — preservando dinámica pre-master 1:1...',
+        72
+      );
     }
+
+    const converged = convergeMasteringLimiterDrive(
+      pass1L,
+      pass1R,
+      targetSampleRate,
+      exportChain
+    );
+    const inputLufs =
+      inputReportStats?.detectedInputLufs ?? converged.pass1Stats.integratedLufs;
+    const finalL = converged.finalL;
+    const finalR = converged.finalR;
+    const finalLimiterStats = converged.limiterStats;
+    const finalStats = converged.finalStats;
 
     const finalBuffer = new OfflineAudioContext(
       2,
@@ -1638,7 +1835,8 @@ export class WebAudioMasteringEngine {
     finalBuffer.copyToChannel(finalL, 0);
     finalBuffer.copyToChannel(finalR, 1);
 
-    const grBudgetExceeded = finalLimiterStats.maxGainReductionDb > 6.5;
+    const grBudgetExceeded =
+      limiterEnabled && finalLimiterStats.maxGainReductionDb > 6.5;
     const grBudgetWarning = grBudgetExceeded
       ? `El limitador aplicó ${finalLimiterStats.maxGainReductionDb.toFixed(1)} dB de reducción para alcanzar ${targetLufs.toFixed(1)} LUFS. Para preservar mayor dinámica, prueba un Target LUFS más moderado.`
       : undefined;
@@ -1654,7 +1852,9 @@ export class WebAudioMasteringEngine {
       inputLufs,
       outputLufs: finalStats.integratedLufs,
       targetLufs,
-      lufsErrorLu: Number((finalStats.integratedLufs - targetLufs).toFixed(2)),
+      lufsErrorLu: converged.bypassed
+        ? 0
+        : Number((finalStats.integratedLufs - targetLufs).toFixed(2)),
       lraLu: finalStats.lraLu,
       finalTruePeakDbTp: finalLimiterStats.finalTruePeakDbTp,
       samplePeakDb: finalStats.samplePeakDb,

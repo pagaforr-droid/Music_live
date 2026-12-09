@@ -7,6 +7,10 @@ export { ABComparisonBar } from './components/ABComparisonBar';
 export { AiMasteringAssistantPanel } from './components/AiMasteringAssistantPanel';
 export { DualSpectrumVisualizer } from './components/DualSpectrumVisualizer';
 export { LoudnessMeterPanel } from './components/LoudnessMeterPanel';
+export {
+  MasteringSignalChainBar,
+  SectionPowerPill,
+} from './components/MasteringSignalChainBar';
 export { MidSideSurgicalControls } from './components/MidSideSurgicalControls';
 export { PresetSelectorGrid } from './components/PresetSelectorGrid';
 export {
@@ -18,6 +22,8 @@ export {
 export {
   WebAudioMasteringEngine,
   applyKickBassSidechainToBassArrays,
+  extractCalibrationCompositeData,
+  convergeMasteringLimiterDrive,
 } from './engine/WebAudioMasteringEngine';
 export { buildMasteringDspGraph } from './engine/MasteringGraphBuilder';
 export { createMidSideMatrix } from './engine/MidSideMatrix';
@@ -37,8 +43,10 @@ export {
 export { encodeAudioBufferToWav24Bit } from './engine/Wav24BitEncoder';
 
 export {
+  DEFAULT_MASTERING_SECTION_TOGGLES,
   PRO_PRESETS_CATALOG,
   getPresetById,
+  normalizeSectionToggles,
   extractSurgicalOverridesFromPreset,
   buildEffectiveDspChain,
 } from './presets/proPresetsCatalog';

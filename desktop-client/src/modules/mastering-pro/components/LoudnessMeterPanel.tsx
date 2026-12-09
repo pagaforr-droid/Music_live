@@ -8,6 +8,8 @@ interface LoudnessMeterPanelProps {
   targetLufs: number;
   ceilingDbTp: number;
   monoMakerFreq: number;
+  limiterEnabled?: boolean;
+  monoMakerEnabled?: boolean;
   lastExportQa?: ExportQaReport | null;
 }
 
@@ -18,6 +20,8 @@ export const LoudnessMeterPanel: React.FC<LoudnessMeterPanelProps> = ({
   targetLufs,
   ceilingDbTp,
   monoMakerFreq,
+  limiterEnabled = true,
+  monoMakerEnabled = true,
   lastExportQa,
 }) => {
   const active = Boolean(metrics.isMeteringActive);
@@ -74,12 +78,18 @@ export const LoudnessMeterPanel: React.FC<LoudnessMeterPanelProps> = ({
         </div>
         <span
           className={`text-[10px] font-mono px-2.5 py-1 rounded-full border ${
-            active
+            !limiterEnabled
+              ? 'bg-slate-100 border-slate-200 text-slate-600 font-semibold'
+              : active
               ? 'bg-sky-50 border-sky-300 text-sky-700 font-semibold'
               : 'bg-slate-100 border-slate-200 text-slate-600'
           }`}
         >
-          {active ? `● VIVO · Target ${targetLufs.toFixed(1)}` : `Target ${targetLufs.toFixed(1)} LUFS`}
+          {!limiterEnabled
+            ? 'LIMITER OFF (Unity)'
+            : active
+            ? `● VIVO · Target ${targetLufs.toFixed(1)}`
+            : `Target ${targetLufs.toFixed(1)} LUFS`}
         </span>
       </div>
 
@@ -154,11 +164,13 @@ export const LoudnessMeterPanel: React.FC<LoudnessMeterPanelProps> = ({
               MASTER
             </span>
             <div className="w-7 flex-1 min-h-[130px] rounded-lg bg-white border border-slate-200 relative overflow-hidden flex flex-col justify-end p-1 shadow-inner">
-              <div
-                className="absolute left-0 right-0 h-0.5 bg-slate-900 z-10"
-                style={{ bottom: `${normLufs(targetLufs)}%` }}
-                title={`Target ${targetLufs.toFixed(1)} LUFS`}
-              />
+              {limiterEnabled && (
+                <div
+                  className="absolute left-0 right-0 h-0.5 bg-slate-900 z-10"
+                  style={{ bottom: `${normLufs(targetLufs)}%` }}
+                  title={`Target ${targetLufs.toFixed(1)} LUFS`}
+                />
+              )}
               <div
                 className="w-full rounded bg-gradient-to-t from-sky-600 via-sky-400 to-cyan-300 transition-all duration-75"
                 style={{
@@ -278,7 +290,7 @@ export const LoudnessMeterPanel: React.FC<LoudnessMeterPanelProps> = ({
           <span>-1.0 Phase</span>
           <span>0.0 Wide</span>
           <span className="text-sky-700 font-semibold">
-            +1.0 Mono ({monoMakerFreq}Hz)
+            +1.0 Mono ({monoMakerEnabled ? `${monoMakerFreq}Hz` : 'OFF'})
           </span>
         </div>
       </div>

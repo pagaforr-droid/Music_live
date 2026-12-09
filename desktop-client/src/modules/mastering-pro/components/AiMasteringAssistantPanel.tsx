@@ -16,9 +16,12 @@ import type {
   AiCriticalEqPoint,
   AiFilterSuggestion,
   EQBandConfig,
+  MasteringSectionId,
   SpectralAdaptationReport,
   SurgicalOverrides,
 } from '../types/mastering.types';
+import { normalizeSectionToggles } from '../presets/proPresetsCatalog';
+import { SectionPowerPill } from './MasteringSignalChainBar';
 
 interface AiMasteringAssistantPanelProps {
   report: SpectralAdaptationReport | null;
@@ -30,6 +33,7 @@ interface AiMasteringAssistantPanelProps {
   onApplyFilterSuggestion: (suggestion: AiFilterSuggestion) => void;
   onApplyAiCompression: () => void;
   onApplyAiStereoWidth: () => void;
+  onToggleSection?: (sectionId: MasteringSectionId) => void;
   onChangeOverride: <K extends keyof SurgicalOverrides>(
     key: K,
     value: SurgicalOverrides[K]
@@ -59,6 +63,7 @@ export const AiMasteringAssistantPanel: React.FC<
   onApplyFilterSuggestion,
   onApplyAiCompression,
   onApplyAiStereoWidth,
+  onToggleSection,
   onChangeOverride,
   onUpdateCustomEqBand,
 }) => {
@@ -66,6 +71,7 @@ export const AiMasteringAssistantPanel: React.FC<
     'critical-points' | 'filters' | 'custom-eq' | 'comp-stereo'
   >('critical-points');
   const [appliedIds, setAppliedIds] = useState<Record<string, boolean>>({});
+  const toggles = normalizeSectionToggles(overrides.sectionToggles);
 
   useEffect(() => {
     setAppliedIds({});
@@ -533,17 +539,35 @@ export const AiMasteringAssistantPanel: React.FC<
             className="p-5 flex flex-col gap-3.5"
           >
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
-              <div>
-                <h4 className="text-xs font-semibold uppercase tracking-wider text-sky-700">
-                  Ecualizador Paramétrico Personalizado Mid/Side & De-Esser
-                </h4>
-                <p className="text-[11px] text-slate-500">
-                  Ajusta frecuencia exacta (Hz), ganancia (dB), ancho de banda (Q), tipo de filtro y canal (`MID`, `SIDE`, `STEREO`) en tiempo real.
-                </p>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div>
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-sky-700">
+                    Ecualizador Paramétrico Personalizado Mid/Side & De-Esser
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    Ajusta frecuencia exacta (Hz), ganancia (dB), ancho de banda (Q), tipo de filtro y canal (`MID`, `SIDE`, `STEREO`) en tiempo real.
+                  </p>
+                </div>
+                <SectionPowerPill
+                  compact
+                  label="EQ M/S"
+                  enabled={toggles.eqEnabled}
+                  onToggle={() => onToggleSection?.('eq')}
+                />
               </div>
-              <div className="flex items-center gap-3 text-xs font-mono">
-                <span className="text-slate-600">
-                  Filtro Subsonic HPF:{' '}
+              <div className="flex items-center gap-2.5 text-xs font-mono">
+                <SectionPowerPill
+                  compact
+                  label="HPF"
+                  enabled={toggles.subsonicHpfEnabled}
+                  onToggle={() => onToggleSection?.('subsonicHpf')}
+                />
+                <span
+                  className={`text-slate-600 ${
+                    toggles.subsonicHpfEnabled ? '' : 'opacity-45'
+                  }`}
+                >
+                  Subsonic:{' '}
                   <strong className="text-sky-700">
                     {overrides.highPassFreq} Hz
                   </strong>
@@ -557,12 +581,18 @@ export const AiMasteringAssistantPanel: React.FC<
                   onChange={(e) =>
                     onChangeOverride('highPassFreq', Number(e.target.value))
                   }
-                  className="w-28 mastering-fader"
+                  className={`w-28 mastering-fader ${
+                    toggles.subsonicHpfEnabled ? '' : 'opacity-45'
+                  }`}
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+            <div
+              className={`grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 transition-opacity ${
+                toggles.eqEnabled ? '' : 'opacity-45'
+              }`}
+            >
               {overrides.customEqBands.map((band) => {
                 const gainVal =
                   band.id === 'mid-sub-punch'
@@ -783,12 +813,17 @@ export const AiMasteringAssistantPanel: React.FC<
             {/* Custom Compression Console */}
             <div className="rounded-xl mastering-subpanel p-4 flex flex-col justify-between gap-3.5">
               <div>
-                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
                   <div className="flex items-center gap-2">
                     <Gauge size={15} className="text-sky-600" />
                     <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-900">
                       Personalizar Compresión Bus Glue
                     </h4>
+                    <SectionPowerPill
+                      compact
+                      enabled={toggles.compressorEnabled}
+                      onToggle={() => onToggleSection?.('compressor')}
+                    />
                   </div>
                   <button
                     type="button"
@@ -810,7 +845,11 @@ export const AiMasteringAssistantPanel: React.FC<
                 </p>
 
                 {/* Quick Compression Character Styles */}
-                <div className="grid grid-cols-4 gap-1.5 mt-3">
+                <div
+                  className={`grid grid-cols-4 gap-1.5 mt-3 transition-opacity ${
+                    toggles.compressorEnabled ? '' : 'opacity-45'
+                  }`}
+                >
                   {[
                     {
                       label: 'Punchy Fast',
@@ -863,7 +902,11 @@ export const AiMasteringAssistantPanel: React.FC<
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3.5 pt-2.5 border-t border-slate-200">
+              <div
+                className={`grid grid-cols-2 sm:grid-cols-3 gap-3.5 pt-2.5 border-t border-slate-200 transition-opacity ${
+                  toggles.compressorEnabled ? '' : 'opacity-45'
+                }`}
+              >
                 <div>
                   <div className="flex justify-between text-[11px] font-mono text-slate-600 mb-1">
                     <span>Threshold</span>
@@ -1001,12 +1044,17 @@ export const AiMasteringAssistantPanel: React.FC<
             {/* Custom Stereo Width & Mid/Side Field Console */}
             <div className="rounded-xl mastering-subpanel p-4 flex flex-col justify-between gap-3.5">
               <div>
-                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
                   <div className="flex items-center gap-2">
                     <Radio size={15} className="text-sky-600" />
                     <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-900">
                       Personalizar Amplitud Estéreo 3D & Fase M/S
                     </h4>
+                    <SectionPowerPill
+                      compact
+                      enabled={toggles.stereoImagerEnabled}
+                      onToggle={() => onToggleSection?.('stereoImager')}
+                    />
                   </div>
                   <button
                     type="button"
@@ -1029,7 +1077,11 @@ export const AiMasteringAssistantPanel: React.FC<
                 </p>
 
                 {/* Quick Width Modes */}
-                <div className="grid grid-cols-4 gap-1.5 mt-3">
+                <div
+                  className={`grid grid-cols-4 gap-1.5 mt-3 transition-opacity ${
+                    toggles.stereoImagerEnabled ? '' : 'opacity-45'
+                  }`}
+                >
                   {[
                     { label: 'Mono Check (0%)', w: 0, m: 150 },
                     { label: 'Natural (100%)', w: 100, m: 95 },
@@ -1052,7 +1104,7 @@ export const AiMasteringAssistantPanel: React.FC<
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 pt-2.5 border-t border-slate-200">
-                <div>
+                <div className={toggles.stereoImagerEnabled ? '' : 'opacity-45'}>
                   <div className="flex justify-between text-[11px] font-mono text-slate-600 mb-1">
                     <span>Amplitud Estéreo</span>
                     <span className="text-sky-700 font-bold">
@@ -1072,7 +1124,7 @@ export const AiMasteringAssistantPanel: React.FC<
                   />
                 </div>
 
-                <div>
+                <div className={toggles.stereoImagerEnabled ? '' : 'opacity-45'}>
                   <div className="flex justify-between text-[11px] font-mono text-slate-600 mb-1">
                     <span>Mono Maker (Graves)</span>
                     <span className="text-blue-700 font-bold">
@@ -1092,7 +1144,7 @@ export const AiMasteringAssistantPanel: React.FC<
                   />
                 </div>
 
-                <div>
+                <div className={toggles.eqEnabled ? '' : 'opacity-45'}>
                   <div className="flex justify-between text-[11px] font-mono text-slate-600 mb-1">
                     <span>Expansión Aire Side</span>
                     <span className="text-sky-700 font-bold">

@@ -143,11 +143,14 @@ export class DrumTransientReplacerDSP {
     }
 
     if (transientDuckHandles && clearExisting) {
+      const resetTime = isOffline ? 0 : ctx.currentTime;
       try {
         transientDuckHandles.kickDuckFilter.gain.cancelScheduledValues(0);
-        transientDuckHandles.kickDuckFilter.gain.setValueAtTime(0, 0);
+        transientDuckHandles.kickDuckFilter.gain.setValueAtTime(0, resetTime);
+        transientDuckHandles.kickDuckFilter.gain.value = 0;
         transientDuckHandles.snareDuckFilter.gain.cancelScheduledValues(0);
-        transientDuckHandles.snareDuckFilter.gain.setValueAtTime(0, 0);
+        transientDuckHandles.snareDuckFilter.gain.setValueAtTime(0, resetTime);
+        transientDuckHandles.snareDuckFilter.gain.value = 0;
       } catch {
         // Ignore if context is at 0
       }
@@ -155,12 +158,12 @@ export class DrumTransientReplacerDSP {
     if (!config.enabled || events.length === 0) return;
 
     const safeRate = Math.max(0.5, Math.min(2.0, playbackRate || 1.0));
-    const kickBuffer =
-      this.customKickBuffer ||
-      this.getOrSynthesizeKickBuffer(ctx, config.drumStyle);
-    const snareBuffer =
-      this.customSnareBuffer ||
-      this.getOrSynthesizeSnareBuffer(ctx, config.drumStyle);
+    const kickBuffer = this.customKickBuffer
+      ? this.ensureBufferForContext(ctx, this.customKickBuffer, isOffline)
+      : this.getOrSynthesizeKickBuffer(ctx, config.drumStyle);
+    const snareBuffer = this.customSnareBuffer
+      ? this.ensureBufferForContext(ctx, this.customSnareBuffer, isOffline)
+      : this.getOrSynthesizeSnareBuffer(ctx, config.drumStyle);
 
     const endCycle = startCycle + Math.max(1, Math.min(16, loopCycles));
 
@@ -273,6 +276,28 @@ export class DrumTransientReplacerDSP {
       }
     });
     this.activeScheduledNodes = [];
+  }
+
+  private ensureBufferForContext(
+    ctx: BaseAudioContext,
+    buf: AudioBuffer,
+    isOffline: boolean
+  ): AudioBuffer {
+    if (!isOffline) return buf;
+    if (buf.length <= 0 || buf.numberOfChannels <= 0) return buf;
+    try {
+      const cloned = ctx.createBuffer(
+        buf.numberOfChannels,
+        buf.length,
+        buf.sampleRate
+      );
+      for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+        cloned.copyToChannel(new Float32Array(buf.getChannelData(ch)), ch);
+      }
+      return cloned;
+    } catch {
+      return buf;
+    }
   }
 
   private getOrSynthesizeKickBuffer(

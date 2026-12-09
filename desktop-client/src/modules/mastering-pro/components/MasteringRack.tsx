@@ -19,6 +19,7 @@ import {
   buildEffectiveDspChain,
   extractSurgicalOverridesFromPreset,
   getPresetById,
+  normalizeSectionToggles,
   syncSurgicalOverridesEqBands,
 } from '../presets/proPresetsCatalog';
 import {
@@ -49,6 +50,7 @@ import type {
   DrumLayeringConfig,
   EQBandConfig,
   ExportQaReport,
+  MasteringSectionId,
   MasteringSessionRecord,
   SpectralAdaptationReport,
   StemBusRole,
@@ -61,6 +63,7 @@ import { AiMasteringAssistantPanel } from './AiMasteringAssistantPanel';
 import { DrumLayeringRackPanel } from './DrumLayeringRackPanel';
 import { DualSpectrumVisualizer } from './DualSpectrumVisualizer';
 import { LoudnessMeterPanel } from './LoudnessMeterPanel';
+import { MasteringSignalChainBar } from './MasteringSignalChainBar';
 import { MidSideSurgicalControls } from './MidSideSurgicalControls';
 import { PresetSelectorGrid } from './PresetSelectorGrid';
 import {
@@ -186,6 +189,8 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
     initialSnapshot?.kickBassSidechain ?? true
   );
   const [isMixingStems, setIsMixingStems] = useState<boolean>(false);
+  const [isStemMixActive, setIsStemMixActive] = useState<boolean>(false);
+  const [stemsDirty, setStemsDirty] = useState<boolean>(false);
 
   // Drum Layering & Custom Sample state
   const [detectedDrumHits, setDetectedDrumHits] = useState<DrumHitEvent[]>([]);
@@ -350,6 +355,8 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
             pendingBounce.buffer
           );
           if (reqId !== loadRequestIdRef.current) return;
+          setIsStemMixActive(false);
+          setStemsDirty(false);
           setTrackTitle(pendingBounce.title);
           if (pendingBounce.songId) setActiveSongId(pendingBounce.songId);
           setHasAudio(true);
@@ -453,6 +460,8 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
       });
       const { buffer, report } = await engine.loadAudioFile(file);
       if (reqId !== loadRequestIdRef.current) return;
+      setIsStemMixActive(false);
+      setStemsDirty(false);
       setTrackTitle(file.name);
       setHasAudio(true);
       setDurationSec(buffer.duration);
@@ -494,6 +503,8 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
       });
       const { buffer, report } = await engine.loadAudioFromUrl(url);
       if (reqId !== loadRequestIdRef.current) return;
+      setIsStemMixActive(false);
+      setStemsDirty(false);
       setTrackTitle(title);
       setHasAudio(true);
       setDurationSec(buffer.duration);
@@ -531,6 +542,8 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
       setIsAnalyzing(true);
       const { buffer, report } = await engine.generateStudioDemoTrack();
       if (reqId !== loadRequestIdRef.current) return;
+      setIsStemMixActive(false);
+      setStemsDirty(false);
       setTrackTitle('Zitio Studio Reference Mix (118 BPM Stereo)');
       setHasAudio(true);
       setDurationSec(buffer.duration);
@@ -664,6 +677,10 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
             }
           : b
       );
+      next.sectionToggles = {
+        ...normalizeSectionToggles(prev.sectionToggles),
+        eqEnabled: true,
+      };
       return syncSurgicalOverridesEqBands(next);
     });
 
@@ -677,12 +694,43 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
 
   const handleApplyFilterSuggestion = (suggestion: AiFilterSuggestion) => {
     setIsBypassed(false);
-    setOverrides((prev) =>
-      syncSurgicalOverridesEqBands({
+    setOverrides((prev) => {
+      const nextToggles = { ...normalizeSectionToggles(prev.sectionToggles) };
+      if (suggestion.id === 'subsonic-rumble') {
+        nextToggles.subsonicHpfEnabled = true;
+      } else if (suggestion.id === 'mono-maker-lock') {
+        nextToggles.stereoImagerEnabled = true;
+      } else if (suggestion.id === 'spectral-line-killer') {
+        nextToggles.resonanceKillerEnabled = true;
+      } else if (suggestion.id === 'harmonic-exciter' || suggestion.id === 'de-harsh-notch') {
+        nextToggles.eqEnabled = true;
+        nextToggles.saturationEnabled = true;
+      } else {
+        nextToggles.eqEnabled = true;
+      }
+
+      const patchBandId =
+        suggestion.id === 'de-esser'
+          ? 'stereo-sibilance'
+          : suggestion.id === 'de-harsh-notch'
+          ? 'stereo-de-harsh'
+          : suggestion.id === 'anti-mud-filter'
+          ? 'stereo-mud-cut'
+          : suggestion.id === 'harmonic-exciter'
+          ? 'side-air-shelf'
+          : null;
+
+      return syncSurgicalOverridesEqBands({
         ...prev,
         ...suggestion.patchOverrides,
-      })
-    );
+        sectionToggles: nextToggles,
+        customEqBands: patchBandId
+          ? prev.customEqBands.map((b) =>
+              b.id === patchBandId ? { ...b, enabled: true } : b
+            )
+          : prev.customEqBands,
+      });
+    });
     setStatusBanner({
       type: 'success',
       message: `Filtro activado: ${suggestion.name}.`,
@@ -701,6 +749,10 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
       compressorReleaseMs: c.releaseMs,
       compressorKneeDb: c.kneeDb,
       compressorGlueMixPct: c.parallelMixPct,
+      sectionToggles: {
+        ...normalizeSectionToggles(prev.sectionToggles),
+        compressorEnabled: true,
+      },
     }));
     setStatusBanner({
       type: 'success',
@@ -718,6 +770,14 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
         stereoWidthPct: s.recommendedWidthPct,
         monoMakerFreq: s.recommendedMonoMakerHz,
         sideAirBoostDb: s.recommendedSideAirDb,
+        sectionToggles: {
+          ...normalizeSectionToggles(prev.sectionToggles),
+          stereoImagerEnabled: true,
+          eqEnabled: true,
+        },
+        customEqBands: prev.customEqBands.map((b) =>
+          b.id === 'side-air-shelf' ? { ...b, enabled: true } : b
+        ),
       })
     );
     setStatusBanner({
@@ -761,13 +821,92 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
   ) => {
     setIsBypassed(false);
     setOverrides((prev) => {
+      const faderBandMap: Partial<Record<keyof SurgicalOverrides, string>> = {
+        midLowPunchDb: 'mid-sub-punch',
+        stereoMudCutDb: 'stereo-mud-cut',
+        midPresenceDb: 'mid-vocal-bite',
+        deHarshnessCutDb: 'stereo-de-harsh',
+        sibilanceCutDb: 'stereo-sibilance',
+        sibilanceFreqHz: 'stereo-sibilance',
+        sideAirBoostDb: 'side-air-shelf',
+      };
+      const wakeBandId = faderBandMap[key];
       const next: SurgicalOverrides = {
         ...prev,
         [key]: value,
+        customEqBands: wakeBandId
+          ? prev.customEqBands.map((b) =>
+              b.id === wakeBandId ? { ...b, enabled: true } : b
+            )
+          : prev.customEqBands,
       };
       return syncSurgicalOverridesEqBands(next);
     });
   };
+
+  const handleToggleSection = useCallback((sectionId: MasteringSectionId) => {
+    setOverrides((prev) => {
+      if (sectionId === 'drumLayering') {
+        return {
+          ...prev,
+          drumLayering: {
+            ...prev.drumLayering,
+            enabled: !prev.drumLayering.enabled,
+          },
+        };
+      }
+      if (sectionId === 'forensicHumanizer') {
+        return {
+          ...prev,
+          forensicHumanizer: {
+            ...prev.forensicHumanizer,
+            enabled: !prev.forensicHumanizer.enabled,
+          },
+        };
+      }
+      const keyMap = {
+        subsonicHpf: 'subsonicHpfEnabled',
+        eq: 'eqEnabled',
+        resonanceKiller: 'resonanceKillerEnabled',
+        stereoImager: 'stereoImagerEnabled',
+        compressor: 'compressorEnabled',
+        saturation: 'saturationEnabled',
+        limiter: 'limiterEnabled',
+      } as const;
+      const key = keyMap[sectionId];
+      const current = normalizeSectionToggles(prev.sectionToggles);
+      return {
+        ...prev,
+        sectionToggles: {
+          ...current,
+          [key]: !current[key],
+        },
+      };
+    });
+  }, []);
+
+  const handleSetAllSections = useCallback((enabled: boolean) => {
+    setOverrides((prev) => ({
+      ...prev,
+      sectionToggles: {
+        subsonicHpfEnabled: enabled,
+        eqEnabled: enabled,
+        resonanceKillerEnabled: enabled,
+        stereoImagerEnabled: enabled,
+        compressorEnabled: enabled,
+        saturationEnabled: enabled,
+        limiterEnabled: enabled,
+      },
+      forensicHumanizer: {
+        ...prev.forensicHumanizer,
+        enabled,
+      },
+      drumLayering: {
+        ...prev.drumLayering,
+        enabled,
+      },
+    }));
+  }, []);
 
   const handleStartBandPassSolo = useCallback(
     (freqHz: number, qFactor: number) => {
@@ -868,6 +1007,10 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
       return {
         ...prev,
         resonanceNotches: nextList,
+        sectionToggles: {
+          ...normalizeSectionToggles(prev.sectionToggles),
+          resonanceKillerEnabled: true,
+        },
       };
     });
   }, []);
@@ -889,6 +1032,7 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
               : s
           )
         );
+        setStemsDirty(true);
         setStatusBanner({
           type: 'info',
           message: `Stem "${file.name}" cargado en bus ${role.toUpperCase()}.`,
@@ -911,43 +1055,81 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
     setStems((prev) =>
       prev.map((s) => (s.role === role ? { ...s, ...patch } : s))
     );
+    setStemsDirty(true);
   };
 
-  const handleMixStemsToMaster = async () => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    const reqId = ++loadRequestIdRef.current;
-    try {
-      setIsMixingStems(true);
-      const { buffer, report } = await engine.mixStemsIntoMasteringBuffer(
-        stems,
-        kickBassSidechain
-      );
-      if (reqId !== loadRequestIdRef.current) return;
-      setTrackTitle('Stem Mix Bus (Sidechain Bombo→Bajo Activo)');
-      setHasAudio(true);
-      setDurationSec(buffer.duration);
-      setCurrentTimeSec(0);
-      setAdaptationReport(report);
-      setLastExportQa(null);
-      setLiveMetrics(engine.getLiveMetrics());
-      syncAnalyserNodes();
-      setStatusBanner({
-        type: 'success',
-        message:
-          'Stems sumados con Sidechain Bombo→Bajo e inyectados en la cadena Mid/Side.',
-      });
-    } catch (err) {
-      if (reqId !== loadRequestIdRef.current) return;
-      setStatusBanner({
-        type: 'error',
-        message:
-          err instanceof Error ? err.message : 'Error al mezclar los Stems.',
-      });
-    } finally {
-      setIsMixingStems(false);
-    }
-  };
+  const handleMixStemsToMaster = useCallback(
+    async (silent = false) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const reqId = ++loadRequestIdRef.current;
+      const wasPlaying = engine.getIsPlaying();
+      const savedTime = engine.getCurrentTimeSec();
+      try {
+        setIsMixingStems(true);
+        const { buffer, report } = await engine.mixStemsIntoMasteringBuffer(
+          stems,
+          kickBassSidechain
+        );
+        if (reqId !== loadRequestIdRef.current) return;
+        setIsStemMixActive(true);
+        setStemsDirty(false);
+        setTrackTitle(
+          kickBassSidechain
+            ? 'Stem Mix Bus (Sidechain Bombo→Bajo Activo)'
+            : 'Stem Mix Bus (4 Buses Estéreo)'
+        );
+        setHasAudio(true);
+        setDurationSec(buffer.duration);
+        setLastExportQa(null);
+        setAdaptationReport(report);
+        syncAnalyserNodes();
+
+        if (wasPlaying && buffer.duration > 0.05) {
+          const resumeSec = Math.max(0, Math.min(buffer.duration - 0.05, savedTime));
+          engine.seek(resumeSec);
+          setCurrentTimeSec(resumeSec);
+          await engine.play();
+          setIsPlaying(true);
+        } else {
+          setCurrentTimeSec(0);
+          setIsPlaying(false);
+        }
+
+        setLiveMetrics(engine.getLiveMetrics());
+        if (!silent) {
+          setStatusBanner({
+            type: 'success',
+            message: kickBassSidechain
+              ? 'Stems sumados con Sidechain Bombo→Bajo e inyectados en la cadena Mid/Side.'
+              : 'Stems sumados e inyectados en la cadena Mid/Side.',
+          });
+        }
+      } catch (err) {
+        if (reqId !== loadRequestIdRef.current) return;
+        if (!silent) {
+          setStatusBanner({
+            type: 'error',
+            message:
+              err instanceof Error ? err.message : 'Error al mezclar los Stems.',
+          });
+        }
+      } finally {
+        setIsMixingStems(false);
+      }
+    },
+    [stems, kickBassSidechain, syncAnalyserNodes]
+  );
+
+  // Auto-sync live & offline Stem Mix Bus when user tweaks stem faders, mute/solo, pan, or sidechain
+  useEffect(() => {
+    if (!isStemMixActive || !stemsDirty || isMixingStems) return;
+    if (!stems.some((s) => s.audioBuffer !== null)) return;
+    const timer = setTimeout(() => {
+      void handleMixStemsToMaster(true);
+    }, 320);
+    return () => clearTimeout(timer);
+  }, [isStemMixActive, stemsDirty, isMixingStems, stems, handleMixStemsToMaster]);
 
   const handleExportConfigFile = () => {
     const snapshot = saveActiveMasteringConfigSnapshot(
@@ -1004,6 +1186,18 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
     try {
       setIsExporting(true);
       setIsBypassed(false);
+
+      if (
+        isStemMixActive &&
+        stemsDirty &&
+        stems.some((s) => s.audioBuffer !== null)
+      ) {
+        setExportProgress({
+          stage: 'Sincronizando cambios pendientes de Stems al Bus Master...',
+          pct: 5,
+        });
+        await handleMixStemsToMaster(true);
+      }
 
       // Snapshot inmutable en memoria (sin round-trip por localStorage como fuente de verdad)
       const snapshot = saveActiveMasteringConfigSnapshot(
@@ -1062,6 +1256,19 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
     try {
       setIsSavingCloud(true);
       setIsBypassed(false);
+
+      if (
+        isStemMixActive &&
+        stemsDirty &&
+        stems.some((s) => s.audioBuffer !== null)
+      ) {
+        setExportProgress({
+          stage: 'Sincronizando cambios pendientes de Stems al Bus Master...',
+          pct: 5,
+        });
+        await handleMixStemsToMaster(true);
+      }
+
       setStatusBanner({
         type: 'info',
         message:
@@ -1354,6 +1561,8 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
           isBypassed={isBypassed}
           isGainMatch={isGainMatch}
           targetLufs={overrides.targetLufs}
+          limiterEnabled={effectiveDspChain.sectionToggles?.limiterEnabled !== false}
+          eqEnabled={effectiveDspChain.sectionToggles?.eqEnabled !== false}
           autoAdaptEnabled={autoAdaptEnabled}
           isAnalyzing={isAnalyzing}
           isExporting={isExporting}
@@ -1371,6 +1580,15 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
           onToggleAutoAdapt={() => setAutoAdaptEnabled((a) => !a)}
           onExportWav24={() => void handleExportWav24()}
           onSaveToCloud={() => void handleSaveToCloud()}
+        />
+
+        {/* 1.5. Modular Signal Chain Strip (9 Independent Stage Power Toggles) */}
+        <MasteringSignalChainBar
+          overrides={overrides}
+          intensityPct={intensityPct}
+          isBypassed={isBypassed}
+          onToggleSection={handleToggleSection}
+          onSetAllSections={handleSetAllSections}
         />
 
         {/* 2. Main Visual & Metering Grid */}
@@ -1436,9 +1654,27 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
                 postAnalyserNode={analyserNodes.postAnalyser}
                 isPlaying={isPlaying}
                 hasAudioLoaded={hasAudio}
-                monoMakerFreqHz={effectiveDspChain.monoMakerFreq}
-                aiFixMarkers={aiFixMarkers}
-                resonanceNotches={effectiveDspChain.resonanceNotches}
+                monoMakerFreqHz={
+                  !isBypassed &&
+                  (effectiveDspChain.intensityScale ?? 1) > 0.005 &&
+                  effectiveDspChain.sectionToggles?.stereoImagerEnabled !== false
+                    ? effectiveDspChain.monoMakerFreq
+                    : undefined
+                }
+                aiFixMarkers={
+                  !isBypassed &&
+                  (effectiveDspChain.intensityScale ?? 1) > 0.005 &&
+                  effectiveDspChain.sectionToggles?.eqEnabled !== false
+                    ? aiFixMarkers
+                    : []
+                }
+                resonanceNotches={
+                  !isBypassed &&
+                  (effectiveDspChain.intensityScale ?? 1) > 0.005 &&
+                  effectiveDspChain.sectionToggles?.resonanceKillerEnabled !== false
+                    ? effectiveDspChain.resonanceNotches
+                    : []
+                }
                 onToggleResonanceNotchAtFreq={handleToggleResonanceNotchAtFreq}
                 onStartBandPassSolo={handleStartBandPassSolo}
                 onUpdateBandPassSolo={handleUpdateBandPassSolo}
@@ -1454,6 +1690,16 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
               targetLufs={overrides.targetLufs}
               ceilingDbTp={overrides.ceilingDbTp}
               monoMakerFreq={overrides.monoMakerFreq}
+              limiterEnabled={
+                !isBypassed &&
+                (effectiveDspChain.intensityScale ?? 1) > 0.005 &&
+                effectiveDspChain.sectionToggles?.limiterEnabled !== false
+              }
+              monoMakerEnabled={
+                !isBypassed &&
+                (effectiveDspChain.intensityScale ?? 1) > 0.005 &&
+                effectiveDspChain.sectionToggles?.stereoImagerEnabled !== false
+              }
               lastExportQa={lastExportQa}
             />
           </div>
@@ -1470,6 +1716,7 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
           onApplyFilterSuggestion={handleApplyFilterSuggestion}
           onApplyAiCompression={handleApplyAiCompression}
           onApplyAiStereoWidth={handleApplyAiStereoWidth}
+          onToggleSection={handleToggleSection}
           onChangeOverride={handleChangeOverride}
           onUpdateCustomEqBand={handleUpdateCustomEqBand}
         />
@@ -1518,15 +1765,21 @@ export const MasteringRack: React.FC<StudioMasteringModuleProps> = ({
           stems={stems}
           kickBassSidechain={kickBassSidechain}
           isMixingStems={isMixingStems}
+          isStemMixActive={isStemMixActive}
+          hasPendingStemChanges={stemsDirty}
           onChangeOverride={handleChangeOverride}
+          onToggleSection={handleToggleSection}
           onResetToPreset={() => {
             setOverrides(extractSurgicalOverridesFromPreset(selectedPreset));
             setAiResetToken((t) => t + 1);
           }}
           onLoadStemFile={(role, file) => void handleLoadStemFile(role, file)}
           onUpdateStemState={handleUpdateStemState}
-          onToggleKickBassSidechain={() => setKickBassSidechain((v) => !v)}
-          onMixStemsToMaster={() => void handleMixStemsToMaster()}
+          onToggleKickBassSidechain={() => {
+            setKickBassSidechain((v) => !v);
+            setStemsDirty(true);
+          }}
+          onMixStemsToMaster={() => void handleMixStemsToMaster(false)}
         />
       </div>
 

@@ -2,10 +2,35 @@ import type {
   DrumKitStyle,
   MasteringDspChain,
   MasteringPreset,
+  MasteringSectionToggles,
   SurgicalOverrides,
 } from '../types/mastering.types';
 import { DEFAULT_DRUM_LAYERING_CONFIG } from '../engine/DrumTransientReplacerDSP';
 import { DEFAULT_FORENSIC_HUMANIZER_CONFIG } from '../engine/ForensicHumanizerDSP';
+
+export const DEFAULT_MASTERING_SECTION_TOGGLES: MasteringSectionToggles = {
+  subsonicHpfEnabled: true,
+  eqEnabled: true,
+  resonanceKillerEnabled: true,
+  stereoImagerEnabled: true,
+  compressorEnabled: true,
+  saturationEnabled: true,
+  limiterEnabled: true,
+};
+
+export function normalizeSectionToggles(
+  partial?: Partial<MasteringSectionToggles> | null
+): MasteringSectionToggles {
+  return {
+    subsonicHpfEnabled: partial?.subsonicHpfEnabled ?? true,
+    eqEnabled: partial?.eqEnabled ?? true,
+    resonanceKillerEnabled: partial?.resonanceKillerEnabled ?? true,
+    stereoImagerEnabled: partial?.stereoImagerEnabled ?? true,
+    compressorEnabled: partial?.compressorEnabled ?? true,
+    saturationEnabled: partial?.saturationEnabled ?? true,
+    limiterEnabled: partial?.limiterEnabled ?? true,
+  };
+}
 
 export const PRO_PRESETS_CATALOG: MasteringPreset[] = [
   {
@@ -713,6 +738,7 @@ export function extractSurgicalOverridesFromPreset(
         ? 'arena-worship'
         : 'stadium-rock') as DrumKitStyle,
     },
+    sectionToggles: normalizeSectionToggles(dspChain.sectionToggles),
   };
 }
 
@@ -753,6 +779,7 @@ export function syncSurgicalOverridesEqBands(
   return {
     ...overrides,
     customEqBands: syncedBands,
+    sectionToggles: normalizeSectionToggles(overrides.sectionToggles),
   };
 }
 
@@ -771,19 +798,21 @@ export function buildEffectiveDspChain(
     airDeltaDb: number;
   } | null
 ): MasteringDspChain {
+  const toggles = normalizeSectionToggles(overrides.sectionToggles);
   const scale = Math.max(0, Math.min(1.5, intensityPct / 100));
   const isTrueBypass = scale <= 0.005;
+  const eqActive = !isTrueBypass && toggles.eqEnabled;
 
-  // Subtle spectral delta assist when Auto-Adapt is active (capped to ±0.8 dB so it never fights manual sliders)
+  // Subtle spectral delta assist when Auto-Adapt & EQ are active (capped to ±0.8 dB so it never fights manual sliders)
   const clampDelta = (d: number) => Math.max(-0.8, Math.min(0.8, d * 0.25));
-  const subDelta = deltaAdjustments ? clampDelta(deltaAdjustments.subDeltaDb) * scale : 0;
-  const lowMidDelta = deltaAdjustments
-    ? clampDelta(deltaAdjustments.lowMidDeltaDb) * scale
-    : 0;
-  const presenceDelta = deltaAdjustments
-    ? clampDelta(deltaAdjustments.presenceDeltaDb) * scale
-    : 0;
-  const airDelta = deltaAdjustments ? clampDelta(deltaAdjustments.airDeltaDb) * scale : 0;
+  const subDelta =
+    eqActive && deltaAdjustments ? clampDelta(deltaAdjustments.subDeltaDb) * scale : 0;
+  const lowMidDelta =
+    eqActive && deltaAdjustments ? clampDelta(deltaAdjustments.lowMidDeltaDb) * scale : 0;
+  const presenceDelta =
+    eqActive && deltaAdjustments ? clampDelta(deltaAdjustments.presenceDeltaDb) * scale : 0;
+  const airDelta =
+    eqActive && deltaAdjustments ? clampDelta(deltaAdjustments.airDeltaDb) * scale : 0;
 
   const clampGain = (val: number, min = -12, max = 12) =>
     Math.max(min, Math.min(max, Number(val.toFixed(2))));
@@ -819,41 +848,61 @@ export function buildEffectiveDspChain(
       rawGain = band.gainDb * scale;
     }
 
+    const bandActive = eqActive && band.enabled !== false;
     return {
       ...band,
       freq: Math.max(20, Math.min(20000, freq)),
-      gainDb: isTrueBypass || band.enabled === false ? 0 : clampGain(rawGain),
+      enabled: bandActive,
+      gainDb: bandActive ? clampGain(rawGain) : 0,
     };
   });
 
+  const stereoImagerActive = !isTrueBypass && toggles.stereoImagerEnabled;
   // Width percentage (0% = true Mono -60dB side => 0.0 gain, 100% = 0dB side, 150% = +3.5dB side)
-  const effectiveWidthPct = isTrueBypass
+  const effectiveWidthPct = !stereoImagerActive
     ? 100
     : 100 + (overrides.stereoWidthPct - 100) * Math.min(1.25, scale);
-  const sideGainDb =
-    effectiveWidthPct <= 0.5
-      ? -60
-      : clampGain(20 * Math.log10(Math.max(0.01, effectiveWidthPct / 100)), -36, 6);
-
-  // Saturation drive scaled linearly by Macro Intensity (0% => 0 drive)
-  const effectiveDrive = isTrueBypass
+  const sideGainDb = !stereoImagerActive
     ? 0
-    : Math.max(0, Math.min(0.95, (overrides.tapeDrivePct / 100) * scale));
+    : effectiveWidthPct <= 0.5
+    ? -60
+    : clampGain(20 * Math.log10(Math.max(0.01, effectiveWidthPct / 100)), -36, 6);
 
-  // Compressor ratio & parallel mix scaled cleanly (0% => parallelMix = 0)
-  const effectiveRatio = isTrueBypass
+  // Saturation drive scaled linearly by Macro Intensity (0% or disabled => 0 drive & 0 warmth tilt)
+  const rawSatDrive = Math.max(0, Math.min(0.95, (overrides.tapeDrivePct / 100) * scale));
+  const saturationActive =
+    !isTrueBypass && toggles.saturationEnabled && rawSatDrive > 0.002;
+  const effectiveDrive = saturationActive ? rawSatDrive : 0;
+  const warmthTiltDb = saturationActive
+    ? Number(
+        (
+          basePreset.dspChain.saturation.warmthTiltDb *
+          scale *
+          Math.min(
+            1.25,
+            rawSatDrive / Math.max(0.08, basePreset.dspChain.saturation.drive || 0.2)
+          )
+        ).toFixed(2)
+      )
+    : 0;
+
+  // Compressor ratio & parallel mix scaled cleanly (disabled or 0% => parallelMix = 0)
+  const compressorActive = !isTrueBypass && toggles.compressorEnabled;
+  const effectiveRatio = !compressorActive
     ? 1.0
     : Math.max(
         1.05,
         1 + (overrides.compressorRatio - 1) * Math.min(1.25, scale)
       );
 
-  const killerScale = isTrueBypass
+  const resonanceActive = !isTrueBypass && toggles.resonanceKillerEnabled;
+  const killerScale = !resonanceActive
     ? 0
     : Math.max(0, Math.min(1.5, (overrides.resonanceKillerPct ?? 100) / 100)) * scale;
   const resonanceNotches = (overrides.resonanceNotches || []).map((n) => ({
     ...n,
-    gainCutDb: clampGain(n.gainCutDb * killerScale, -14, 0),
+    enabled: resonanceActive && n.enabled !== false,
+    gainCutDb: resonanceActive ? clampGain(n.gainCutDb * killerScale, -14, 0) : 0,
   }));
 
   const rawHumanizer = overrides.forensicHumanizer
@@ -888,15 +937,27 @@ export function buildEffectiveDspChain(
         snareMix: Math.min(1, rawDrum.snareMix * Math.min(1.2, scale)),
       };
 
+  const subsonicHpfActive = !isTrueBypass && toggles.subsonicHpfEnabled;
+  const limiterActive = !isTrueBypass && toggles.limiterEnabled;
+
   return {
     intensityScale: scale,
-    highPassFreq: isTrueBypass
+    sectionToggles: {
+      subsonicHpfEnabled: subsonicHpfActive,
+      eqEnabled: eqActive,
+      resonanceKillerEnabled: resonanceActive,
+      stereoImagerEnabled: stereoImagerActive,
+      compressorEnabled: compressorActive,
+      saturationEnabled: saturationActive,
+      limiterEnabled: limiterActive,
+    },
+    highPassFreq: !subsonicHpfActive
       ? 18
       : Math.max(
           18,
           Math.min(60, overrides.highPassFreq || basePreset.dspChain.highPassFreq)
         ),
-    monoMakerFreq: isTrueBypass
+    monoMakerFreq: !stereoImagerActive
       ? 30
       : Math.max(30, Math.min(220, overrides.monoMakerFreq)),
     eqBands,
@@ -915,7 +976,7 @@ export function buildEffectiveDspChain(
       ),
       kneeDb: Math.max(0, Math.min(24, overrides.compressorKneeDb ?? 6)),
       makeupGainDb: 0,
-      parallelMix: isTrueBypass
+      parallelMix: !compressorActive
         ? 0
         : Math.max(
             0,
@@ -925,9 +986,7 @@ export function buildEffectiveDspChain(
     saturation: {
       type: overrides.saturationType,
       drive: Number(effectiveDrive.toFixed(3)),
-      warmthTiltDb: isTrueBypass
-        ? 0
-        : Number((basePreset.dspChain.saturation.warmthTiltDb * scale).toFixed(2)),
+      warmthTiltDb,
     },
     stereoWidth: {
       sideGainDb,

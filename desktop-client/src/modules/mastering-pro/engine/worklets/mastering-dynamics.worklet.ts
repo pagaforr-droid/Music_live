@@ -56,7 +56,15 @@ class MasteringBusCompressorProcessor extends AudioWorkletProcessor {
       }
       if (msg.type === 'config') {
         this.core.updateParams(msg.params);
-        if (msg.bypass !== undefined) this.bypass = msg.bypass;
+        if (msg.bypass !== undefined) {
+          this.bypass = msg.bypass;
+          if (msg.bypass) {
+            this.core.reset();
+            this.peakGrDb = 0;
+            this.framesSincePost = 0;
+            this.port.postMessage({ type: 'gr', grDb: 0 });
+          }
+        }
       }
     };
   }
@@ -125,7 +133,15 @@ class MasteringLookaheadLimiterProcessor extends AudioWorkletProcessor {
       }
       if (msg.type === 'config') {
         this.core.updateParams(msg.params);
-        if (msg.bypass !== undefined) this.bypass = msg.bypass;
+        if (msg.bypass !== undefined) {
+          this.bypass = msg.bypass;
+          if (msg.bypass) {
+            this.core.reset();
+            this.peakGrDb = 0;
+            this.framesSincePost = 0;
+            this.port.postMessage({ type: 'gr', grDb: 0 });
+          }
+        }
       }
     };
   }

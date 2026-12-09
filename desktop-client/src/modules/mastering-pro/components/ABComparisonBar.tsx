@@ -23,6 +23,8 @@ interface ABComparisonBarProps {
   isBypassed: boolean;
   isGainMatch: boolean;
   targetLufs: number;
+  limiterEnabled?: boolean;
+  eqEnabled?: boolean;
   autoAdaptEnabled: boolean;
   isAnalyzing: boolean;
   isExporting: boolean;
@@ -75,6 +77,8 @@ export const ABComparisonBar: React.FC<ABComparisonBarProps> = ({
   isBypassed,
   isGainMatch,
   targetLufs,
+  limiterEnabled = true,
+  eqEnabled = true,
   autoAdaptEnabled,
   isAnalyzing,
   isExporting,
@@ -289,22 +293,40 @@ export const ABComparisonBar: React.FC<ABComparisonBarProps> = ({
             whileTap={{ scale: 0.97 }}
             onClick={onToggleAutoAdapt}
             className={`h-9 px-3 rounded-xl border text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
-              autoAdaptEnabled
+              autoAdaptEnabled && eqEnabled
                 ? 'bg-sky-50 border-sky-200 text-sky-700'
-                : 'bg-slate-100 border-slate-200 text-slate-500'
+                : 'bg-slate-100 border-slate-200 text-slate-500 opacity-75'
             }`}
-            title="Activa/desactiva la corrección espectral adaptativa (deltaGain) sobre el preset"
+            title={
+              eqEnabled
+                ? 'Activa/desactiva la corrección espectral adaptativa (deltaGain) sobre el preset'
+                : 'Sección EQ desactivada (Delta EQ en pausa hasta activar EQ M/S)'
+            }
           >
-            Delta EQ: {autoAdaptEnabled ? 'ON' : 'OFF'}
+            Delta EQ: {autoAdaptEnabled ? (eqEnabled ? 'ON' : 'PAUSA') : 'OFF'}
           </motion.button>
         </div>
 
         {/* Right: Target LUFS Selector + Export 24-Bit WAV + Cloud Save */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center bg-slate-100 border border-slate-200 rounded-xl p-1 gap-0.5">
+          <div
+            className={`flex items-center bg-slate-100 border border-slate-200 rounded-xl p-1 gap-0.5 ${
+              limiterEnabled ? '' : 'opacity-55'
+            }`}
+            title={
+              limiterEnabled
+                ? 'Objetivo de sonoridad del Maximizer'
+                : 'Maximizer / Limiter desactivado (exportación en Unity Pre-Master)'
+            }
+          >
             <Volume2 size={13} className="text-slate-500 ml-2 mr-1 shrink-0" />
+            {!limiterEnabled && (
+              <span className="px-2 py-0.5 rounded-md bg-slate-200 text-slate-700 text-[9.5px] font-mono font-bold mr-1">
+                LIM OFF
+              </span>
+            )}
             {TARGET_LUFS_OPTIONS.map((opt) => {
-              const active = Math.abs(targetLufs - opt.lufs) < 0.3;
+              const active = limiterEnabled && Math.abs(targetLufs - opt.lufs) < 0.3;
               return (
                 <button
                   key={opt.lufs}

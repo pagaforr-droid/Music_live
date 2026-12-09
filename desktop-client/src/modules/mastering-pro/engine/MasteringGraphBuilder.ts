@@ -62,6 +62,16 @@ export interface MasteringGraphHandles {
   midSideMatrix: MidSideMatrixHandles;
   compWorkletNode: AudioWorkletNode | null;
   limiterWorkletNode: AudioWorkletNode | null;
+  bypassGates: {
+    hpfDryGain: GainNode;
+    hpfWetGain: GainNode;
+    stereoEqDryGain: GainNode;
+    stereoEqWetGain: GainNode;
+    notchDryGain: GainNode;
+    notchWetGain: GainNode;
+    satDryBypassGain: GainNode;
+    satWetActiveGain: GainNode;
+  };
   getLiveGainReduction: () => { compGrDb: number; limGrDb: number };
   resetDynamics: () => void;
   applyDspChain: (
@@ -72,12 +82,29 @@ export interface MasteringGraphHandles {
   dispose: () => void;
 }
 
+function applyAudioParam(
+  param: AudioParam,
+  value: number,
+  now?: number,
+  timeConstant = 0.012
+): void {
+  param.value = value;
+  if (now === undefined) return;
+  if (now <= 0.0001) {
+    param.setValueAtTime(value, 0);
+  } else {
+    param.setTargetAtTime(value, now, timeConstant);
+  }
+}
+
 function configureStereoFilterNode(
   node: BiquadFilterNode,
   band: EQBandConfig,
+  eqEnabled: boolean,
   now?: number
 ): void {
-  const isActiveStereo = band.channel === 'stereo' && band.enabled !== false;
+  const isActiveStereo =
+    eqEnabled && band.channel === 'stereo' && band.enabled !== false;
   const effectiveType: BiquadFilterType = isActiveStereo ? band.type : 'peaking';
   const clampedFreq = Math.max(20, Math.min(20000, band.freq));
   const clampedQ = Math.max(0.2, Math.min(24, band.q));
@@ -86,15 +113,9 @@ function configureStereoFilterNode(
   if (node.type !== effectiveType) {
     node.type = effectiveType;
   }
-  node.frequency.value = clampedFreq;
-  node.Q.value = clampedQ;
-  node.gain.value = effectiveGain;
-
-  if (now !== undefined) {
-    node.frequency.setTargetAtTime(clampedFreq, now, 0.012);
-    node.Q.setTargetAtTime(clampedQ, now, 0.012);
-    node.gain.setTargetAtTime(effectiveGain, now, 0.012);
-  }
+  applyAudioParam(node.frequency, clampedFreq, now);
+  applyAudioParam(node.Q, clampedQ, now);
+  applyAudioParam(node.gain, effectiveGain, now);
 }
 
 export function buildBusCompressorParams(chain: MasteringDspChain): BusCompressorParams {
@@ -122,17 +143,66 @@ export function buildLookaheadLimiterParams(
   };
 }
 
+function computePreStageFlags(chain: MasteringDspChain) {
+  const isTrueBypass = (chain.intensityScale ?? 1) <= 0.005;
+  const toggles = chain.sectionToggles;
+  const hpfActive = !isTrueBypass && toggles?.subsonicHpfEnabled !== false;
+  const eqSectionActive = !isTrueBypass && toggles?.eqEnabled !== false;
+  const stereoEqActive =
+    eqSectionActive &&
+    chain.eqBands.some(
+      (b) =>
+        b.channel === 'stereo' &&
+        b.enabled !== false &&
+        (b.type === 'notch' || Math.abs(b.gainDb) > 1e-3)
+    );
+  const hasActiveMidSideEq =
+    eqSectionActive &&
+    chain.eqBands.some(
+      (b) =>
+        (b.channel === 'mid' || b.channel === 'side') &&
+        b.enabled !== false &&
+        (b.type === 'notch' || Math.abs(b.gainDb) > 1e-3)
+    );
+  const stereoImagerActive = !isTrueBypass && toggles?.stereoImagerEnabled !== false;
+  const notchesActive =
+    !isTrueBypass &&
+    toggles?.resonanceKillerEnabled !== false &&
+    (chain.resonanceNotches || []).some(
+      (n) => n.enabled && Math.abs(n.gainCutDb) > 0.05
+    );
+  return {
+    isTrueBypass,
+    hpfActive,
+    eqSectionActive,
+    stereoEqActive,
+    hasActiveMidSideEq,
+    stereoImagerActive,
+    notchesActive,
+  };
+}
+
 /**
  * Builds Stage 2 -> Stage 3 -> Drum Layering Sum (Pre-Compressor).
  * Shared identically by full live graph and Offline Pass 1A!
+ * Every sub-stage includes a true dry/wet bypass path so disabled sections are bit-transparent.
  */
 export function buildPreCompressorStages(
   ctx: BaseAudioContext,
   initialChain: MasteringDspChain
 ) {
+  const initFlags = computePreStageFlags(initialChain);
+
   const inputNode = ctx.createGain();
   inputNode.channelCount = 2;
   inputNode.channelCountMode = 'explicit';
+
+  // Stage 2A: Subsonic High-Pass + true dry bypass
+  const hpfDryGain = ctx.createGain();
+  hpfDryGain.gain.value = initFlags.hpfActive ? 0.0 : 1.0;
+  const hpfWetGain = ctx.createGain();
+  hpfWetGain.gain.value = initFlags.hpfActive ? 1.0 : 0.0;
+  const postHpfNode = ctx.createGain();
 
   const subsonicHpf = ctx.createBiquadFilter();
   subsonicHpf.type = 'highpass';
@@ -142,21 +212,48 @@ export function buildPreCompressorStages(
   );
   subsonicHpf.Q.value = Math.SQRT1_2;
 
+  inputNode.connect(hpfDryGain);
+  hpfDryGain.connect(postHpfNode);
   inputNode.connect(subsonicHpf);
-  let lastStage2Node: AudioNode = subsonicHpf;
+  subsonicHpf.connect(hpfWetGain);
+  hpfWetGain.connect(postHpfNode);
 
+  // Stage 2B: Parametric Stereo EQ + true dry bypass
+  const stereoEqDryGain = ctx.createGain();
+  stereoEqDryGain.gain.value = initFlags.stereoEqActive ? 0.0 : 1.0;
+  const stereoEqWetGain = ctx.createGain();
+  stereoEqWetGain.gain.value = initFlags.stereoEqActive ? 1.0 : 0.0;
+  const postStereoEqNode = ctx.createGain();
+
+  postHpfNode.connect(stereoEqDryGain);
+  stereoEqDryGain.connect(postStereoEqNode);
+
+  let lastStereoEqNode: AudioNode = postHpfNode;
   const stereoBandFilters = new Map<string, BiquadFilterNode>();
   for (const band of initialChain.eqBands) {
     const filter = ctx.createBiquadFilter();
-    configureStereoFilterNode(filter, band);
-    lastStage2Node.connect(filter);
-    lastStage2Node = filter;
+    configureStereoFilterNode(filter, band, initFlags.eqSectionActive);
+    lastStereoEqNode.connect(filter);
+    lastStereoEqNode = filter;
     stereoBandFilters.set(band.id, filter);
   }
+  lastStereoEqNode.connect(stereoEqWetGain);
+  stereoEqWetGain.connect(postStereoEqNode);
+
+  // Stage 2C: Spectral Line Killer Q=12 Notches + true dry bypass
+  const notchDryGain = ctx.createGain();
+  notchDryGain.gain.value = initFlags.notchesActive ? 0.0 : 1.0;
+  const notchWetGain = ctx.createGain();
+  notchWetGain.gain.value = initFlags.notchesActive ? 1.0 : 0.0;
+  const postNotchNode = ctx.createGain();
+
+  postStereoEqNode.connect(notchDryGain);
+  notchDryGain.connect(postNotchNode);
 
   const MAX_RESONANCE_NOTCHES = 6;
   const resonanceNotchFilters: BiquadFilterNode[] = [];
   const initialNotches = initialChain.resonanceNotches || [];
+  let lastNotchNode: AudioNode = postStereoEqNode;
   for (let i = 0; i < MAX_RESONANCE_NOTCHES; i++) {
     const notchNode = ctx.createBiquadFilter();
     notchNode.type = 'peaking';
@@ -166,33 +263,45 @@ export function buildPreCompressorStages(
       : 3800 + i * 900;
     notchNode.Q.value = spec ? Math.max(4, Math.min(24, spec.q)) : 12.0;
     notchNode.gain.value =
-      spec && spec.enabled && Math.abs(spec.gainCutDb) > 0.05
+      initFlags.notchesActive &&
+      spec &&
+      spec.enabled &&
+      Math.abs(spec.gainCutDb) > 0.05
         ? Math.max(-14, Math.min(0, spec.gainCutDb))
         : 0;
-    lastStage2Node.connect(notchNode);
-    lastStage2Node = notchNode;
+    lastNotchNode.connect(notchNode);
+    lastNotchNode = notchNode;
     resonanceNotchFilters.push(notchNode);
   }
+  lastNotchNode.connect(notchWetGain);
+  notchWetGain.connect(postNotchNode);
 
   const drumMudSuppressFilter = ctx.createBiquadFilter();
   drumMudSuppressFilter.type = 'peaking';
   drumMudSuppressFilter.frequency.value = 78;
   drumMudSuppressFilter.Q.value = 1.65;
   drumMudSuppressFilter.gain.value =
+    !initFlags.isTrueBypass &&
     initialChain.drumLayering?.enabled &&
     initialChain.drumLayering?.suppressOriginalMud
       ? -1.6 * Math.max(0.25, initialChain.drumLayering.kickMix)
       : 0;
-  lastStage2Node.connect(drumMudSuppressFilter);
-  lastStage2Node = drumMudSuppressFilter;
+  postNotchNode.connect(drumMudSuppressFilter);
 
   const midSideMatrix = createMidSideMatrix(
     ctx,
     initialChain.monoMakerFreq,
     initialChain.stereoWidth.sideGainDb,
-    initialChain.eqBands
+    initialChain.eqBands,
+    initFlags.stereoImagerActive
   );
-  lastStage2Node.connect(midSideMatrix.inputNode);
+  midSideMatrix.updateRouting({
+    stereoImagerEnabled: initFlags.stereoImagerActive,
+    hasActiveMidSideEq: initFlags.hasActiveMidSideEq,
+    monoMakerFreq: initialChain.monoMakerFreq,
+    sideGainDb: initialChain.stereoWidth.sideGainDb,
+  });
+  drumMudSuppressFilter.connect(midSideMatrix.inputNode);
 
   const kickDuckFilter = ctx.createBiquadFilter();
   kickDuckFilter.type = 'peaking';
@@ -217,45 +326,72 @@ export function buildPreCompressorStages(
   drumLayerBusInput.connect(preGlueSumBus);
 
   const updatePreCompressor = (chain: MasteringDspChain, now: number) => {
+    const flags = computePreStageFlags(chain);
+
+    applyAudioParam(hpfDryGain.gain, flags.hpfActive ? 0.0 : 1.0, now);
+    applyAudioParam(hpfWetGain.gain, flags.hpfActive ? 1.0 : 0.0, now);
     const clampedHpf = Math.max(18, Math.min(60, chain.highPassFreq));
-    subsonicHpf.frequency.value = clampedHpf;
-    subsonicHpf.frequency.setTargetAtTime(clampedHpf, now, 0.012);
+    applyAudioParam(subsonicHpf.frequency, clampedHpf, now);
+
+    applyAudioParam(stereoEqDryGain.gain, flags.stereoEqActive ? 0.0 : 1.0, now);
+    applyAudioParam(stereoEqWetGain.gain, flags.stereoEqActive ? 1.0 : 0.0, now);
 
     for (const band of chain.eqBands) {
+      const effectiveBand = flags.eqSectionActive
+        ? band
+        : { ...band, enabled: false, gainDb: 0 };
       const stereoNode = stereoBandFilters.get(band.id);
-      if (stereoNode) configureStereoFilterNode(stereoNode, band, now);
-      midSideMatrix.updateBand(band, now);
+      if (stereoNode) {
+        configureStereoFilterNode(
+          stereoNode,
+          effectiveBand,
+          flags.eqSectionActive,
+          now
+        );
+      }
+      midSideMatrix.updateBand(effectiveBand, now);
     }
 
+    applyAudioParam(notchDryGain.gain, flags.notchesActive ? 0.0 : 1.0, now);
+    applyAudioParam(notchWetGain.gain, flags.notchesActive ? 1.0 : 0.0, now);
     const activeNotches = chain.resonanceNotches || [];
     for (let i = 0; i < MAX_RESONANCE_NOTCHES; i++) {
       const node = resonanceNotchFilters[i];
       const spec = activeNotches[i];
-      if (spec && spec.enabled && Math.abs(spec.gainCutDb) > 0.05) {
+      if (
+        flags.notchesActive &&
+        spec &&
+        spec.enabled &&
+        Math.abs(spec.gainCutDb) > 0.05
+      ) {
         const f = Math.max(120, Math.min(18000, spec.freqHz));
         const q = Math.max(4, Math.min(24, spec.q));
         const g = Math.max(-14, Math.min(0, spec.gainCutDb));
-        node.frequency.value = f;
-        node.Q.value = q;
-        node.gain.value = g;
-        node.frequency.setTargetAtTime(f, now, 0.012);
-        node.Q.setTargetAtTime(q, now, 0.012);
-        node.gain.setTargetAtTime(g, now, 0.012);
+        applyAudioParam(node.frequency, f, now);
+        applyAudioParam(node.Q, q, now);
+        applyAudioParam(node.gain, g, now);
       } else {
-        node.gain.value = 0;
-        node.gain.setTargetAtTime(0, now, 0.012);
+        applyAudioParam(node.gain, 0, now);
       }
     }
 
     const mudSuppressDb =
-      chain.drumLayering?.enabled && chain.drumLayering?.suppressOriginalMud
+      !flags.isTrueBypass &&
+      chain.drumLayering?.enabled &&
+      chain.drumLayering?.suppressOriginalMud
         ? -1.6 * Math.max(0.25, chain.drumLayering.kickMix)
         : 0;
-    drumMudSuppressFilter.gain.value = mudSuppressDb;
-    drumMudSuppressFilter.gain.setTargetAtTime(mudSuppressDb, now, 0.012);
+    applyAudioParam(drumMudSuppressFilter.gain, mudSuppressDb, now);
 
-    midSideMatrix.updateMonoMakerFreq(chain.monoMakerFreq, now);
-    midSideMatrix.updateSideGainDb(chain.stereoWidth.sideGainDb, now);
+    midSideMatrix.updateRouting(
+      {
+        stereoImagerEnabled: flags.stereoImagerActive,
+        hasActiveMidSideEq: flags.hasActiveMidSideEq,
+        monoMakerFreq: chain.monoMakerFreq,
+        sideGainDb: chain.stereoWidth.sideGainDb,
+      },
+      now
+    );
   };
 
   return {
@@ -264,19 +400,46 @@ export function buildPreCompressorStages(
     drumLayerBusInput,
     transientDuckHandles: { kickDuckFilter, snareDuckFilter },
     midSideMatrix,
+    bypassGates: {
+      hpfDryGain,
+      hpfWetGain,
+      stereoEqDryGain,
+      stereoEqWetGain,
+      notchDryGain,
+      notchWetGain,
+    },
     updatePreCompressor,
   };
 }
 
+function isSaturationStageActive(chain: MasteringDspChain): boolean {
+  const isTrueBypass = (chain.intensityScale ?? 1) <= 0.005;
+  if (isTrueBypass) return false;
+  if (chain.sectionToggles?.saturationEnabled === false) return false;
+  return (
+    chain.saturation.drive > 0.002 ||
+    Math.abs(chain.saturation.warmthTiltDb) > 0.02
+  );
+}
+
 /**
- * Builds Stage 4B (Click-Free Dual-WaveShaper 4x Saturator +8dB Headroom) -> Stage 4C (Analog Restorer).
+ * Builds Stage 4B (Click-Free Dual-WaveShaper 4x Saturator +8dB Headroom + True Dry Bypass)
+ * -> Stage 4C (Analog Restorer).
  * Shared identically by live graph and Offline Pass 1B!
  */
 export function buildPostCompressorStages(
   ctx: BaseAudioContext,
   initialChain: MasteringDspChain
 ) {
+  const initSatActive = isSaturationStageActive(initialChain);
+
   const inputNode = ctx.createGain();
+  const satDryBypassGain = ctx.createGain();
+  satDryBypassGain.gain.value = initSatActive ? 0.0 : 1.0;
+  const satWetActiveGain = ctx.createGain();
+  satWetActiveGain.gain.value = initSatActive ? 1.0 : 0.0;
+  const postSatNode = ctx.createGain();
+
   const satInputGain = ctx.createGain();
 
   const waveShaperA = ctx.createWaveShaper();
@@ -298,22 +461,29 @@ export function buildPostCompressorStages(
   const warmthTilt = ctx.createBiquadFilter();
   warmthTilt.type = 'lowshelf';
   warmthTilt.frequency.value = 175;
-  warmthTilt.gain.value = initialChain.saturation.warmthTiltDb;
+  warmthTilt.gain.value = initSatActive ? initialChain.saturation.warmthTiltDb : 0;
 
   const satOutputTrim = ctx.createGain();
 
   let currentSatSignature = '';
   const updateSaturationState = (
-    type: MasteringDspChain['saturation']['type'],
-    drive: number,
-    tiltDb: number,
+    chain: MasteringDspChain,
     now: number,
     isInit = false
   ) => {
+    const satActive = isSaturationStageActive(chain);
+    const bypassNow = isInit ? undefined : now;
+    applyAudioParam(satDryBypassGain.gain, satActive ? 0.0 : 1.0, bypassNow);
+    applyAudioParam(satWetActiveGain.gain, satActive ? 1.0 : 0.0, bypassNow);
+
+    const type = chain.saturation.type;
+    const drive = satActive ? chain.saturation.drive : 0;
+    const tiltDb = satActive ? chain.saturation.warmthTiltDb : 0;
+
     const sig = `${type}:${drive.toFixed(3)}`;
     if (sig !== currentSatSignature) {
       const nextCurve = generateAnalogSaturationCurve(type, drive);
-      if (isInit || now <= 0.001) {
+      if (isInit || now <= 0.0001) {
         waveShaperA.curve = nextCurve;
         shaperGainA.gain.value = 1.0;
         shaperGainB.gain.value = 0.0;
@@ -339,23 +509,15 @@ export function buildPostCompressorStages(
       type,
       drive
     );
-    satInputGain.gain.value = inputGainLinear;
-    satInputGain.gain.setTargetAtTime(inputGainLinear, now, 0.012);
-
-    satOutputTrim.gain.value = outputTrimLinear;
-    satOutputTrim.gain.setTargetAtTime(outputTrimLinear, now, 0.012);
-
-    warmthTilt.gain.value = tiltDb;
-    warmthTilt.gain.setTargetAtTime(tiltDb, now, 0.012);
+    applyAudioParam(satInputGain.gain, inputGainLinear, bypassNow);
+    applyAudioParam(satOutputTrim.gain, outputTrimLinear, bypassNow);
+    applyAudioParam(warmthTilt.gain, tiltDb, bypassNow);
   };
 
-  updateSaturationState(
-    initialChain.saturation.type,
-    initialChain.saturation.drive,
-    initialChain.saturation.warmthTiltDb,
-    ctx.currentTime,
-    true
-  );
+  updateSaturationState(initialChain, ctx.currentTime, true);
+
+  inputNode.connect(satDryBypassGain);
+  satDryBypassGain.connect(postSatNode);
 
   inputNode.connect(satInputGain);
   satInputGain.connect(waveShaperA);
@@ -366,29 +528,42 @@ export function buildPostCompressorStages(
   shaperGainB.connect(dcBlocker);
   dcBlocker.connect(warmthTilt);
   warmthTilt.connect(satOutputTrim);
+  satOutputTrim.connect(satWetActiveGain);
+  satWetActiveGain.connect(postSatNode);
+
+  const isTrueBypassInit = (initialChain.intensityScale ?? 1) <= 0.005;
+  const initHumanizerCfg = initialChain.forensicHumanizer
+    ? {
+        ...initialChain.forensicHumanizer,
+        enabled: !isTrueBypassInit && initialChain.forensicHumanizer.enabled,
+      }
+    : { ...DEFAULT_FORENSIC_HUMANIZER_CONFIG, enabled: false };
 
   const humanizerStage = ForensicHumanizerDSP.createControllableHumanizerStage(
     ctx,
-    initialChain.forensicHumanizer ?? DEFAULT_FORENSIC_HUMANIZER_CONFIG
+    initHumanizerCfg
   );
-  satOutputTrim.connect(humanizerStage.inputNode);
+  postSatNode.connect(humanizerStage.inputNode);
 
   const updatePostCompressor = (chain: MasteringDspChain, now: number) => {
-    updateSaturationState(
-      chain.saturation.type,
-      chain.saturation.drive,
-      chain.saturation.warmthTiltDb,
-      now,
-      false
-    );
+    updateSaturationState(chain, now, false);
+    const isTrueBypass = (chain.intensityScale ?? 1) <= 0.005;
     if (chain.forensicHumanizer) {
-      humanizerStage.updateConfig(chain.forensicHumanizer, now);
+      humanizerStage.updateConfig(
+        {
+          ...chain.forensicHumanizer,
+          enabled: !isTrueBypass && chain.forensicHumanizer.enabled,
+        },
+        now
+      );
     }
   };
 
   return {
     inputNode,
     outputNode: humanizerStage.outputNode,
+    satDryBypassGain,
+    satWetActiveGain,
     updatePostCompressor,
     dispose: () => humanizerStage.dispose(),
   };
@@ -412,19 +587,26 @@ export function buildMasteringDspGraph(
   let compGrDb = 0;
   let limGrDb = 0;
 
+  const isTrueBypassInit = (initialChain.intensityScale ?? 1) <= 0.005;
+  const isCompBypassInit =
+    isTrueBypassInit ||
+    initialChain.sectionToggles?.compressorEnabled === false ||
+    initialChain.compressor.parallelMix <= 0.005;
+  const isLimBypassInit =
+    isTrueBypassInit || initialChain.sectionToggles?.limiterEnabled === false;
+
   const canCreateWorklet =
     typeof AudioWorkletNode !== 'undefined' && registeredDynamicsCtx.has(ctx);
 
   if (canCreateWorklet) {
     try {
-      const isInitBypass = (initialChain.intensityScale ?? 1) <= 0.005;
       compWorkletNode = new AudioWorkletNode(ctx, 'mastering-bus-compressor', {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [2],
         processorOptions: {
           initialParams: buildBusCompressorParams(initialChain),
-          initialBypass: isInitBypass || initialChain.compressor.parallelMix <= 0.005,
+          initialBypass: isCompBypassInit,
         },
       });
       compWorkletNode.port.onmessage = (
@@ -443,8 +625,11 @@ export function buildMasteringDspGraph(
           numberOfOutputs: 1,
           outputChannelCount: [2],
           processorOptions: {
-            initialParams: buildLookaheadLimiterParams(initialChain, initialMakeupDriveDb),
-            initialBypass: false,
+            initialParams: buildLookaheadLimiterParams(
+              initialChain,
+              isLimBypassInit ? 0 : initialMakeupDriveDb
+            ),
+            initialBypass: isLimBypassInit,
           },
         }
       );
@@ -462,8 +647,15 @@ export function buildMasteringDspGraph(
   }
 
   // Fallback safety dynamics + brickwall clipper if worklet module isn't available yet
+  const fallbackLimiterDryGain = ctx.createGain();
+  fallbackLimiterDryGain.gain.value = isLimBypassInit ? 1.0 : 0.0;
+  const fallbackLimiterWetGain = ctx.createGain();
+  fallbackLimiterWetGain.gain.value = isLimBypassInit ? 0.0 : 1.0;
+
   const fallbackDriveGain = ctx.createGain();
-  fallbackDriveGain.gain.value = Math.pow(10, Math.min(12, initialMakeupDriveDb) / 20);
+  fallbackDriveGain.gain.value = isLimBypassInit
+    ? 1.0
+    : Math.pow(10, Math.min(12, initialMakeupDriveDb) / 20);
   const fallbackSafetyComp = ctx.createDynamicsCompressor();
   fallbackSafetyComp.threshold.value = -2.0;
   fallbackSafetyComp.knee.value = 2.0;
@@ -485,31 +677,50 @@ export function buildMasteringDspGraph(
     limiterWorkletNode.connect(outputNode);
   } else {
     preStages.outputNode.connect(postStages.inputNode);
+    postStages.outputNode.connect(fallbackLimiterDryGain);
+    fallbackLimiterDryGain.connect(outputNode);
+
     postStages.outputNode.connect(fallbackDriveGain);
     fallbackDriveGain.connect(fallbackSafetyComp);
     fallbackSafetyComp.connect(fallbackBrickwallShaper);
-    fallbackBrickwallShaper.connect(outputNode);
+    fallbackBrickwallShaper.connect(fallbackLimiterWetGain);
+    fallbackLimiterWetGain.connect(outputNode);
   }
 
-  const syncWorklets = (chain: MasteringDspChain, driveDb: number) => {
+  const syncWorklets = (chain: MasteringDspChain, driveDb: number, now?: number) => {
     const isTrueBypass = (chain.intensityScale ?? 1) <= 0.005;
+    const compBypass =
+      isTrueBypass ||
+      chain.sectionToggles?.compressorEnabled === false ||
+      chain.compressor.parallelMix <= 0.005;
+    const limBypass = isTrueBypass || chain.sectionToggles?.limiterEnabled === false;
+
+    if (compBypass) compGrDb = 0;
+    if (limBypass) limGrDb = 0;
+
     if (compWorkletNode) {
       compWorkletNode.port.postMessage({
         type: 'config',
         params: buildBusCompressorParams(chain),
-        bypass: isTrueBypass || chain.compressor.parallelMix <= 0.005,
+        bypass: compBypass,
       });
     }
     if (limiterWorkletNode) {
       limiterWorkletNode.port.postMessage({
         type: 'config',
-        params: buildLookaheadLimiterParams(chain, driveDb),
-        bypass: false,
+        params: buildLookaheadLimiterParams(chain, limBypass ? 0 : driveDb),
+        bypass: limBypass,
       });
     }
-    fallbackDriveGain.gain.value = isTrueBypass
-      ? 1.0
-      : Math.pow(10, Math.max(-18, Math.min(16, driveDb)) / 20);
+
+    applyAudioParam(fallbackLimiterDryGain.gain, limBypass ? 1.0 : 0.0, now);
+    applyAudioParam(fallbackLimiterWetGain.gain, limBypass ? 0.0 : 1.0, now);
+    applyAudioParam(
+      fallbackDriveGain.gain,
+      limBypass ? 1.0 : Math.pow(10, Math.max(-18, Math.min(16, driveDb)) / 20),
+      now
+    );
+
     if (
       !limiterWorkletNode &&
       Math.abs(chain.limiter.ceilingDbTp - lastFallbackCeiling) > 0.05
@@ -531,7 +742,7 @@ export function buildMasteringDspGraph(
   ) => {
     preStages.updatePreCompressor(chain, now);
     postStages.updatePostCompressor(chain, now);
-    syncWorklets(chain, driveDb);
+    syncWorklets(chain, driveDb, now);
   };
 
   return {
@@ -542,6 +753,11 @@ export function buildMasteringDspGraph(
     midSideMatrix: preStages.midSideMatrix,
     compWorkletNode,
     limiterWorkletNode,
+    bypassGates: {
+      ...preStages.bypassGates,
+      satDryBypassGain: postStages.satDryBypassGain,
+      satWetActiveGain: postStages.satWetActiveGain,
+    },
     getLiveGainReduction: () => ({ compGrDb, limGrDb }),
     resetDynamics: () => {
       compGrDb = 0;

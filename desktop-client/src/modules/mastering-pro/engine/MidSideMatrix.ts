@@ -1,21 +1,54 @@
 import type { EQBandConfig } from '../types/mastering.types';
 
+export interface MidSideRoutingParams {
+  stereoImagerEnabled: boolean;
+  hasActiveMidSideEq: boolean;
+  monoMakerFreq: number;
+  sideGainDb: number;
+}
+
 export interface MidSideMatrixHandles {
   inputNode: GainNode;
   outputNode: GainNode;
   monoMakerFilter: BiquadFilterNode;
   sideWidthGain: GainNode;
+  msMatrixDryGain: GainNode;
+  msMatrixWetGain: GainNode;
+  monoMakerDryGain: GainNode;
+  monoMakerWetGain: GainNode;
   midBandFilters: Map<string, BiquadFilterNode>;
   sideBandFilters: Map<string, BiquadFilterNode>;
-  updateMonoMakerFreq: (freqHz: number, now: number) => void;
-  updateSideGainDb: (sideGainDb: number, now: number) => void;
-  updateBand: (band: EQBandConfig, now: number) => void;
+  updateMonoMakerFreq: (freqHz: number, now?: number) => void;
+  updateSideGainDb: (sideGainDb: number, now?: number) => void;
+  updateBand: (band: EQBandConfig, now?: number) => void;
+  updateRouting: (params: MidSideRoutingParams, now?: number) => void;
 }
 
 function lockMonoDiscrete(node: AudioNode): void {
   node.channelCount = 1;
   node.channelCountMode = 'explicit';
   node.channelInterpretation = 'discrete';
+}
+
+function applyAudioParam(
+  param: AudioParam,
+  value: number,
+  now?: number,
+  timeConstant = 0.012
+): void {
+  param.value = value;
+  if (now === undefined) return;
+  if (now <= 0.0001) {
+    param.setValueAtTime(value, 0);
+  } else {
+    param.setTargetAtTime(value, now, timeConstant);
+  }
+}
+
+function computeSideWidthLinear(sideGainDb: number): number {
+  return sideGainDb <= -36
+    ? 0.0
+    : Math.pow(10, Math.max(-36, Math.min(9, sideGainDb)) / 20);
 }
 
 function configureFilterForChannel(
@@ -36,15 +69,9 @@ function configureFilterForChannel(
   if (node.type !== effectiveType) {
     node.type = effectiveType;
   }
-  node.frequency.value = clampedFreq;
-  node.Q.value = clampedQ;
-  node.gain.value = effectiveGain;
-
-  if (now !== undefined) {
-    node.frequency.setTargetAtTime(clampedFreq, now, 0.012);
-    node.Q.setTargetAtTime(clampedQ, now, 0.012);
-    node.gain.setTargetAtTime(effectiveGain, now, 0.012);
-  }
+  applyAudioParam(node.frequency, clampedFreq, now);
+  applyAudioParam(node.Q, clampedQ, now);
+  applyAudioParam(node.gain, effectiveGain, now);
 }
 
 /**
@@ -57,13 +84,15 @@ function configureFilterForChannel(
  *   R_out = Mid - Side
  *
  * Includes a dedicated Butterworth (Q = 0.7071) High-Pass filter ("Mono Maker")
- * exclusively on the Side channel so all sub-bass energy below monoMakerFreq is 100% centered.
+ * exclusively on the Side channel so all sub-bass energy below monoMakerFreq is 100% centered,
+ * plus clean dry/wet bypass gates for both the full M/S matrix and Mono Maker alone.
  */
 export function createMidSideMatrix(
   ctx: BaseAudioContext,
   initialMonoMakerFreq: number,
   initialSideGainDb: number,
-  eqBands: EQBandConfig[]
+  eqBands: EQBandConfig[],
+  initialStereoImagerEnabled = true
 ): MidSideMatrixHandles {
   const inputNode = ctx.createGain();
   inputNode.channelCount = 2;
@@ -72,6 +101,27 @@ export function createMidSideMatrix(
   const outputNode = ctx.createGain();
   outputNode.channelCount = 2;
   outputNode.channelCountMode = 'explicit';
+
+  const hasInitialMidSideEq = eqBands.some(
+    (b) =>
+      (b.channel === 'mid' || b.channel === 'side') &&
+      b.enabled !== false &&
+      (b.type === 'notch' || Math.abs(b.gainDb) > 1e-3)
+  );
+  const initMatrixActive = initialStereoImagerEnabled || hasInitialMidSideEq;
+
+  const msMatrixDryGain = ctx.createGain();
+  msMatrixDryGain.channelCount = 2;
+  msMatrixDryGain.channelCountMode = 'explicit';
+  msMatrixDryGain.gain.value = initMatrixActive ? 0.0 : 1.0;
+
+  const msMatrixWetGain = ctx.createGain();
+  msMatrixWetGain.channelCount = 2;
+  msMatrixWetGain.channelCountMode = 'explicit';
+  msMatrixWetGain.gain.value = initMatrixActive ? 1.0 : 0.0;
+
+  inputNode.connect(msMatrixDryGain);
+  msMatrixDryGain.connect(outputNode);
 
   const splitter = ctx.createChannelSplitter(2);
   const merger = ctx.createChannelMerger(2);
@@ -123,7 +173,7 @@ export function createMidSideMatrix(
   }
 
   // --- SIDE PROCESSING CHAIN ---
-  // 1. Mono Maker High-Pass Filter on Side channel only (Butterworth Q = 0.7071)
+  // 1. Mono Maker High-Pass Filter on Side channel only (Butterworth Q = 0.7071) + true dry bypass
   const monoMakerFilter = ctx.createBiquadFilter();
   lockMonoDiscrete(monoMakerFilter);
   monoMakerFilter.type = 'highpass';
@@ -133,8 +183,24 @@ export function createMidSideMatrix(
   );
   monoMakerFilter.Q.value = Math.SQRT1_2; // 0.7071 Butterworth (zero resonant bump)
 
+  const monoMakerDryGain = ctx.createGain();
+  lockMonoDiscrete(monoMakerDryGain);
+  monoMakerDryGain.gain.value = initialStereoImagerEnabled ? 0.0 : 1.0;
+
+  const monoMakerWetGain = ctx.createGain();
+  lockMonoDiscrete(monoMakerWetGain);
+  monoMakerWetGain.gain.value = initialStereoImagerEnabled ? 1.0 : 0.0;
+
+  const postMonoMakerSum = ctx.createGain();
+  lockMonoDiscrete(postMonoMakerSum);
+
+  sideSum.connect(monoMakerDryGain);
+  monoMakerDryGain.connect(postMonoMakerSum);
   sideSum.connect(monoMakerFilter);
-  let lastSideNode: AudioNode = monoMakerFilter;
+  monoMakerFilter.connect(monoMakerWetGain);
+  monoMakerWetGain.connect(postMonoMakerSum);
+
+  let lastSideNode: AudioNode = postMonoMakerSum;
 
   // 2. Side EQ Bands (All Band IDs pre-allocated so channel switching is 100% seamless)
   const sideBandFilters = new Map<string, BiquadFilterNode>();
@@ -147,13 +213,12 @@ export function createMidSideMatrix(
     sideBandFilters.set(band.id, filter);
   }
 
-  // 3. Stereo Width Side Gain (-36dB or lower => true digital Mono 0.0)
+  // 3. Stereo Width Side Gain (-36dB or lower => true digital Mono 0.0; unity 1.0 when imager bypassed)
   const sideWidthGain = ctx.createGain();
   lockMonoDiscrete(sideWidthGain);
-  sideWidthGain.gain.value =
-    initialSideGainDb <= -36
-      ? 0.0
-      : Math.pow(10, Math.max(-36, Math.min(9, initialSideGainDb)) / 20);
+  sideWidthGain.gain.value = initialStereoImagerEnabled
+    ? computeSideWidthLinear(initialSideGainDb)
+    : 1.0;
   lastSideNode.connect(sideWidthGain);
 
   // --- DECODE NETWORK: L = Mid + Side, R = Mid - Side ---
@@ -183,29 +248,29 @@ export function createMidSideMatrix(
   midToRight.connect(merger, 0, 1);
   sideToRightInvert.connect(merger, 0, 1);
 
-  merger.connect(outputNode);
+  merger.connect(msMatrixWetGain);
+  msMatrixWetGain.connect(outputNode);
 
   return {
     inputNode,
     outputNode,
     monoMakerFilter,
     sideWidthGain,
+    msMatrixDryGain,
+    msMatrixWetGain,
+    monoMakerDryGain,
+    monoMakerWetGain,
     midBandFilters,
     sideBandFilters,
-    updateMonoMakerFreq: (freqHz: number, now: number) => {
+    updateMonoMakerFreq: (freqHz: number, now?: number) => {
       const clamped = Math.max(30, Math.min(250, freqHz));
-      monoMakerFilter.frequency.value = clamped;
-      monoMakerFilter.frequency.setTargetAtTime(clamped, now, 0.012);
+      applyAudioParam(monoMakerFilter.frequency, clamped, now);
     },
-    updateSideGainDb: (sideGainDb: number, now: number) => {
-      const linear =
-        sideGainDb <= -36
-          ? 0.0
-          : Math.pow(10, Math.max(-36, Math.min(9, sideGainDb)) / 20);
-      sideWidthGain.gain.value = linear;
-      sideWidthGain.gain.setTargetAtTime(linear, now, 0.012);
+    updateSideGainDb: (sideGainDb: number, now?: number) => {
+      const linear = computeSideWidthLinear(sideGainDb);
+      applyAudioParam(sideWidthGain.gain, linear, now);
     },
-    updateBand: (band: EQBandConfig, now: number) => {
+    updateBand: (band: EQBandConfig, now?: number) => {
       const midNode = midBandFilters.get(band.id);
       if (midNode) {
         configureFilterForChannel(midNode, band, 'mid', now);
@@ -214,6 +279,30 @@ export function createMidSideMatrix(
       if (sideNode) {
         configureFilterForChannel(sideNode, band, 'side', now);
       }
+    },
+    updateRouting: (params: MidSideRoutingParams, now?: number) => {
+      const matrixActive = params.stereoImagerEnabled || params.hasActiveMidSideEq;
+      applyAudioParam(msMatrixDryGain.gain, matrixActive ? 0.0 : 1.0, now);
+      applyAudioParam(msMatrixWetGain.gain, matrixActive ? 1.0 : 0.0, now);
+
+      applyAudioParam(
+        monoMakerDryGain.gain,
+        params.stereoImagerEnabled ? 0.0 : 1.0,
+        now
+      );
+      applyAudioParam(
+        monoMakerWetGain.gain,
+        params.stereoImagerEnabled ? 1.0 : 0.0,
+        now
+      );
+
+      const clampedFreq = Math.max(30, Math.min(250, params.monoMakerFreq));
+      applyAudioParam(monoMakerFilter.frequency, clampedFreq, now);
+
+      const widthLinear = params.stereoImagerEnabled
+        ? computeSideWidthLinear(params.sideGainDb)
+        : 1.0;
+      applyAudioParam(sideWidthGain.gain, widthLinear, now);
     },
   };
 }

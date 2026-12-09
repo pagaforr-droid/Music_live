@@ -340,53 +340,52 @@ export class ForensicHumanizerDSP {
     stage4cDcBlocker.connect(wetActiveGain);
     wetActiveGain.connect(outputNode);
 
+    const applyParam = (param: AudioParam, value: number, now: number, tc = 0.012) => {
+      param.value = value;
+      if (now <= 0.0001) {
+        param.setValueAtTime(value, 0);
+      } else {
+        param.setTargetAtTime(value, now, tc);
+      }
+    };
+
     const applyRoutingState = (cfg: ForensicHumanizerConfig, now: number) => {
       const dryVal = cfg.enabled ? 0 : 1;
       const wetVal = cfg.enabled ? 1 : 0;
-      dryBypassGain.gain.value = dryVal;
-      wetActiveGain.gain.value = wetVal;
-      dryBypassGain.gain.setTargetAtTime(dryVal, now, 0.012);
-      wetActiveGain.gain.setTargetAtTime(wetVal, now, 0.012);
+      applyParam(dryBypassGain.gain, dryVal, now);
+      applyParam(wetActiveGain.gain, wetVal, now);
 
       const cap = Math.max(0, Math.min(1, cfg.bassConcentrationCap));
       const bassTamerDb = -1.8 * cap;
       const kickRestoreDb = 0.85 * cap;
-      bassDensityTamer.gain.value = bassTamerDb;
-      kickPunchRestore.gain.value = kickRestoreDb;
-      bassDensityTamer.gain.setTargetAtTime(bassTamerDb, now, 0.012);
-      kickPunchRestore.gain.setTargetAtTime(kickRestoreDb, now, 0.012);
+      applyParam(bassDensityTamer.gain, bassTamerDb, now);
+      applyParam(kickPunchRestore.gain, kickRestoreDb, now);
 
       const trans = Math.max(0, Math.min(1, cfg.transientMicroExpand ?? 0.35));
       const snapDb = 0.95 * trans;
-      transientSnapFilter.gain.value = snapDb;
-      transientSnapFilter.gain.setTargetAtTime(snapDb, now, 0.012);
+      applyParam(transientSnapFilter.gain, snapDb, now);
 
       const formantSmoothActive = Boolean(cfg.rvqFormantDeQuantizer);
       const fs1 = formantSmoothActive ? -0.9 : 0;
       const fs2 = formantSmoothActive ? -0.8 : 0;
-      formantSmooth1.gain.value = fs1;
-      formantSmooth2.gain.value = fs2;
-      formantSmooth1.gain.setTargetAtTime(fs1, now, 0.012);
-      formantSmooth2.gain.setTargetAtTime(fs2, now, 0.012);
+      applyParam(formantSmooth1.gain, fs1, now);
+      applyParam(formantSmooth2.gain, fs2, now);
 
       const drift = Math.max(0, Math.min(1, cfg.analogPhaseAndDrift));
       const depth =
         cfg.monoDownmixCanceller !== false ? 0.000045 * drift : 0;
-      sharedLfoGain.gain.value = depth;
-      sharedLfoGain.gain.setTargetAtTime(depth, now, 0.012);
+      applyParam(sharedLfoGain.gain, depth, now);
 
       const apQ = 0.35 + 0.55 * drift;
       for (let i = 0; i < apChainL.length; i++) {
-        apChainL[i].Q.value = apQ;
-        apChainR[i].Q.value = apQ;
-        apChainL[i].Q.setTargetAtTime(apQ, now, 0.012);
-        apChainR[i].Q.setTargetAtTime(apQ, now, 0.012);
+        applyParam(apChainL[i].Q, apQ, now);
+        applyParam(apChainR[i].Q, apQ, now);
       }
 
       const quantizedDrift = Math.round(drift * 50);
       if (quantizedDrift !== lastWarmthQuantized) {
         const nextWarmthCurve = this.createSeriesWarmthCurve(drift);
-        if (lastWarmthQuantized === -1 || now <= 0.001) {
+        if (lastWarmthQuantized === -1 || now <= 0.0001) {
           analogWarmthShaperA.curve = nextWarmthCurve;
           warmthGainA.gain.value = 1.0;
           warmthGainB.gain.value = 0.0;
@@ -408,23 +407,17 @@ export class ForensicHumanizerDSP {
       const purgeActive = cfg.sunoUltrasonicPurge !== false;
       const notchGain = purgeActive ? -2.4 : 0;
       const purgeCutoff = purgeActive ? 19400 : 22000;
-      barkNotch1.gain.value = notchGain;
-      barkNotch2.gain.value = notchGain;
-      ultrasonicPurgeLpf1.frequency.value = purgeCutoff;
-      ultrasonicPurgeLpf2.frequency.value = purgeCutoff;
-      barkNotch1.gain.setTargetAtTime(notchGain, now, 0.012);
-      barkNotch2.gain.setTargetAtTime(notchGain, now, 0.012);
-      ultrasonicPurgeLpf1.frequency.setTargetAtTime(purgeCutoff, now, 0.012);
-      ultrasonicPurgeLpf2.frequency.setTargetAtTime(purgeCutoff, now, 0.012);
+      applyParam(barkNotch1.gain, notchGain, now);
+      applyParam(barkNotch2.gain, notchGain, now);
+      applyParam(ultrasonicPurgeLpf1.frequency, purgeCutoff, now);
+      applyParam(ultrasonicPurgeLpf2.frequency, purgeCutoff, now);
 
       const exciter = Math.max(0, Math.min(1, cfg.highFreqExciterAmount));
       const exciterGain = 0.16 * SAT_HEADROOM_SCALE * exciter;
-      exciterMixGain.gain.value = exciterGain;
-      exciterMixGain.gain.setTargetAtTime(exciterGain, now, 0.012);
+      applyParam(exciterMixGain.gain, exciterGain, now);
 
       const room = Math.max(0, Math.min(0.15, cfg.studioRoomCoherence));
-      roomWetGain.gain.value = room;
-      roomWetGain.gain.setTargetAtTime(room, now, 0.012);
+      applyParam(roomWetGain.gain, room, now);
 
       const noiseLinear =
         cfg.enabled && cfg.analogConsoleNoiseDb > -84
@@ -433,8 +426,7 @@ export class ForensicHumanizerDSP {
               Math.max(-84, Math.min(-62, cfg.analogConsoleNoiseDb)) / 20
             )
           : 0;
-      noiseGain.gain.value = noiseLinear;
-      noiseGain.gain.setTargetAtTime(noiseLinear, now, 0.012);
+      applyParam(noiseGain.gain, noiseLinear, now);
     };
 
     applyRoutingState(initialConfig, ctx.currentTime);

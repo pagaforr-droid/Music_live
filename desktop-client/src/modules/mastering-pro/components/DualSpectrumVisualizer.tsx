@@ -112,7 +112,11 @@ export const DualSpectrumVisualizer: React.FC<DualSpectrumVisualizerProps> = ({
             const x = i * (barWidth + barGap);
             const norm = waveformPeaks[i] || 0.08;
             const preHalfH = Math.max(2, norm * (h * 0.36));
-            const postBoost = bypassed ? 1.0 : 1.18;
+            const limiterActive =
+              !bypassed &&
+              (chain.intensityScale ?? 1) > 0.005 &&
+              chain.sectionToggles?.limiterEnabled !== false;
+            const postBoost = limiterActive ? 1.16 : 1.0;
             const postHalfH = Math.min(h * 0.46, preHalfH * postBoost);
             const isPlayed = i / numBars <= progress;
 
@@ -197,31 +201,37 @@ export const DualSpectrumVisualizer: React.FC<DualSpectrumVisualizerProps> = ({
             ctx.fillText(marker.label, x - 10, h - 5);
           }
 
-          // 2. Mono Maker Sub-Bass Zone Shade + Vertical Cutoff Line
-          const monoX = freqToNormX(chain.monoMakerFreq) * w;
-          const monoGrad = ctx.createLinearGradient(0, 0, monoX, 0);
-          monoGrad.addColorStop(0, 'rgba(56, 189, 248, 0.16)');
-          monoGrad.addColorStop(1, 'rgba(56, 189, 248, 0.03)');
-          ctx.fillStyle = monoGrad;
-          ctx.fillRect(0, 0, monoX, h - 18);
+          // 2. Mono Maker Sub-Bass Zone Shade + Vertical Cutoff Line (only when Stereo Imager is active)
+          const stereoImagerActive =
+            !bypassed &&
+            (chain.intensityScale ?? 1) > 0.005 &&
+            chain.sectionToggles?.stereoImagerEnabled !== false;
+          if (stereoImagerActive) {
+            const monoX = freqToNormX(chain.monoMakerFreq) * w;
+            const monoGrad = ctx.createLinearGradient(0, 0, monoX, 0);
+            monoGrad.addColorStop(0, 'rgba(56, 189, 248, 0.16)');
+            monoGrad.addColorStop(1, 'rgba(56, 189, 248, 0.03)');
+            ctx.fillStyle = monoGrad;
+            ctx.fillRect(0, 0, monoX, h - 18);
 
-          ctx.save();
-          ctx.setLineDash([4, 4]);
-          ctx.strokeStyle = '#0284c7';
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.moveTo(monoX, 0);
-          ctx.lineTo(monoX, h - 18);
-          ctx.stroke();
-          ctx.restore();
+            ctx.save();
+            ctx.setLineDash([4, 4]);
+            ctx.strokeStyle = '#0284c7';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(monoX, 0);
+            ctx.lineTo(monoX, h - 18);
+            ctx.stroke();
+            ctx.restore();
 
-          ctx.fillStyle = '#0369a1';
-          ctx.font = 'bold 10px monospace';
-          ctx.fillText(
-            `MONO MAKER ${chain.monoMakerFreq}Hz`,
-            Math.max(8, Math.min(w - 135, monoX + 6)),
-            16
-          );
+            ctx.fillStyle = '#0369a1';
+            ctx.font = 'bold 10px monospace';
+            ctx.fillText(
+              `MONO MAKER ${chain.monoMakerFreq}Hz`,
+              Math.max(8, Math.min(w - 135, monoX + 6)),
+              16
+            );
+          }
 
           // 3. Sample Pre & Post FFT Bins (or draw idle ambient floor when paused)
           const { preBins, postBins, sampleRate } = snapshot;
@@ -319,38 +329,45 @@ export const DualSpectrumVisualizer: React.FC<DualSpectrumVisualizerProps> = ({
             ctx.stroke();
           }
 
-          // 6. Draw Surgical EQ Nodes Overlay
+          // 6. Draw Surgical EQ Nodes Overlay (only when EQ stage is enabled and not bypassed)
+          const eqOverlayActive =
+            !bypassed &&
+            (chain.intensityScale ?? 1) > 0.005 &&
+            chain.sectionToggles?.eqEnabled !== false;
           const zeroDbY = usableHeight * 0.48;
-          for (const band of chain.eqBands) {
-            const bx = freqToNormX(band.freq) * w;
-            const by = Math.max(
-              14,
-              Math.min(usableHeight - 10, zeroDbY - band.gainDb * 8.5)
-            );
-            const nodeColor =
-              band.channel === 'mid'
-                ? '#2563eb'
-                : band.channel === 'side'
-                ? '#0ea5e9'
-                : '#475569';
-
-            ctx.beginPath();
-            ctx.arc(bx, by, 4.5, 0, Math.PI * 2);
-            ctx.fillStyle = nodeColor;
-            ctx.fill();
-            ctx.strokeStyle = '#ffffff';
-            ctx.lineWidth = 1.6;
-            ctx.stroke();
-
-            if (Math.abs(band.gainDb) >= 0.4) {
-              ctx.fillStyle = nodeColor;
-              ctx.font = 'bold 9px monospace';
-              const sign = band.gainDb > 0 ? '+' : '';
-              ctx.fillText(
-                `${band.channel.toUpperCase()} ${sign}${band.gainDb.toFixed(1)}dB`,
-                Math.max(4, Math.min(w - 75, bx - 24)),
-                by - 8
+          if (eqOverlayActive) {
+            for (const band of chain.eqBands) {
+              if (band.enabled === false) continue;
+              const bx = freqToNormX(band.freq) * w;
+              const by = Math.max(
+                14,
+                Math.min(usableHeight - 10, zeroDbY - band.gainDb * 8.5)
               );
+              const nodeColor =
+                band.channel === 'mid'
+                  ? '#2563eb'
+                  : band.channel === 'side'
+                  ? '#0ea5e9'
+                  : '#475569';
+
+              ctx.beginPath();
+              ctx.arc(bx, by, 4.5, 0, Math.PI * 2);
+              ctx.fillStyle = nodeColor;
+              ctx.fill();
+              ctx.strokeStyle = '#ffffff';
+              ctx.lineWidth = 1.6;
+              ctx.stroke();
+
+              if (Math.abs(band.gainDb) >= 0.4) {
+                ctx.fillStyle = nodeColor;
+                ctx.font = 'bold 9px monospace';
+                const sign = band.gainDb > 0 ? '+' : '';
+                ctx.fillText(
+                  `${band.channel.toUpperCase()} ${sign}${band.gainDb.toFixed(1)}dB`,
+                  Math.max(4, Math.min(w - 75, bx - 24)),
+                  by - 8
+                );
+              }
             }
           }
         }
@@ -391,7 +408,11 @@ export const DualSpectrumVisualizer: React.FC<DualSpectrumVisualizerProps> = ({
           </span>
           <span className="flex items-center gap-1.5 text-sky-600 font-medium">
             <span className="w-2 h-2 rounded-full bg-sky-500" />
-            SIDE (Aire/Width {dspChain.stereoWidth.widthPct}%)
+            SIDE (Aire/Width{' '}
+            {dspChain.sectionToggles?.stereoImagerEnabled === false
+              ? '100% OFF'
+              : `${dspChain.stereoWidth.widthPct}%`}
+            )
           </span>
           <span className="flex items-center gap-1.5 text-slate-600 font-medium">
             <span className="w-2 h-2 rounded-full bg-slate-600" />

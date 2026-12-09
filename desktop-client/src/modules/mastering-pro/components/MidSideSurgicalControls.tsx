@@ -12,21 +12,27 @@ import {
   Radio,
 } from 'lucide-react';
 import type {
+  MasteringSectionId,
   SaturationType,
   StemBusRole,
   StemTrackState,
   SurgicalOverrides,
 } from '../types/mastering.types';
+import { normalizeSectionToggles } from '../presets/proPresetsCatalog';
+import { SectionPowerPill } from './MasteringSignalChainBar';
 
 interface MidSideSurgicalControlsProps {
   overrides: SurgicalOverrides;
   stems: StemTrackState[];
   kickBassSidechain: boolean;
   isMixingStems: boolean;
+  isStemMixActive?: boolean;
+  hasPendingStemChanges?: boolean;
   onChangeOverride: <K extends keyof SurgicalOverrides>(
     key: K,
     value: SurgicalOverrides[K]
   ) => void;
+  onToggleSection?: (sectionId: MasteringSectionId) => void;
   onResetToPreset: () => void;
   onLoadStemFile: (role: StemBusRole, file: File) => void;
   onUpdateStemState: (
@@ -62,7 +68,10 @@ export const MidSideSurgicalControls: React.FC<
   stems,
   kickBassSidechain,
   isMixingStems,
+  isStemMixActive = false,
+  hasPendingStemChanges = false,
   onChangeOverride,
+  onToggleSection,
   onResetToPreset,
   onLoadStemFile,
   onUpdateStemState,
@@ -71,6 +80,10 @@ export const MidSideSurgicalControls: React.FC<
 }) => {
   const [isOpen, setIsOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<'surgical' | 'stems'>('surgical');
+  const toggles = normalizeSectionToggles(overrides.sectionToggles);
+  const activeNotchesCount = (overrides.resonanceNotches || []).filter(
+    (n) => n.enabled
+  ).length;
 
   const formatSignedDb = (val: number) =>
     `${val > 0 ? '+' : ''}${val.toFixed(1)} dB`;
@@ -173,389 +186,527 @@ export const MidSideSurgicalControls: React.FC<
             transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
             className="p-5 grid grid-cols-1 lg:grid-cols-3 gap-5"
           >
-            {/* Column 1: Mid/Side Matrix & Mono Maker */}
+            {/* Column 1: Mid/Side Matrix, Mono Maker, HPF & Tonales M/S */}
             <div className="rounded-xl mastering-subpanel p-4 flex flex-col gap-3.5">
-              <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
                 <span className="text-xs font-semibold uppercase tracking-wider text-blue-700 flex items-center gap-1.5">
                   <Radio size={13} />
                   1. Matriz Mid/Side & Mono Maker
                 </span>
-                <span className="text-[10px] font-mono text-slate-500">
-                  Butterworth Q=0.7071
-                </span>
-              </div>
-
-              {/* Mono Maker Freq */}
-              <div>
-                <div className="flex justify-between text-xs font-mono mb-1.5">
-                  <span className="text-slate-700 font-sans font-medium">Mono Maker (Corte Side)</span>
-                  <span className="text-blue-700 font-bold">
-                    {overrides.monoMakerFreq} Hz
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={40}
-                  max={200}
-                  step={1}
-                  value={overrides.monoMakerFreq}
-                  onChange={(e) =>
-                    onChangeOverride('monoMakerFreq', Number(e.target.value))
-                  }
-                  className="mastering-fader"
-                />
-                <div className="text-[10.5px] text-slate-500 mt-1">
-                  Centra el 100% del sub-bajo y bombo en Mono por debajo de{' '}
-                  {overrides.monoMakerFreq}Hz.
-                </div>
-              </div>
-
-              {/* Mid Sub Punch */}
-              <div>
-                <div className="flex justify-between text-xs font-mono mb-1.5">
-                  <span className="text-slate-700 font-sans font-medium">Mid Sub-Bass Punch</span>
-                  <span className="text-blue-700 font-bold">
-                    {formatSignedDb(overrides.midLowPunchDb)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={-6}
-                  max={6}
-                  step={0.1}
-                  value={overrides.midLowPunchDb}
-                  onChange={(e) =>
-                    onChangeOverride('midLowPunchDb', Number(e.target.value))
-                  }
-                  className="mastering-fader"
+                <SectionPowerPill
+                  compact
+                  label="Stereo"
+                  enabled={toggles.stereoImagerEnabled}
+                  onToggle={() => onToggleSection?.('stereoImager')}
                 />
               </div>
 
-              {/* Mid Vocal Presence */}
-              <div>
-                <div className="flex justify-between text-xs font-mono mb-1.5">
-                  <span className="text-slate-700 font-sans font-medium">Mid Vocal Focus (Centro)</span>
-                  <span className="text-blue-700 font-bold">
-                    {formatSignedDb(overrides.midPresenceDb)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={-6}
-                  max={6}
-                  step={0.1}
-                  value={overrides.midPresenceDb}
-                  onChange={(e) =>
-                    onChangeOverride('midPresenceDb', Number(e.target.value))
-                  }
-                  className="mastering-fader"
-                />
-              </div>
-
-              {/* Side Air Shelf Boost */}
-              <div>
-                <div className="flex justify-between text-xs font-mono mb-1.5">
-                  <span className="text-slate-700 font-sans font-medium">Side Air Boost (12k–15kHz)</span>
-                  <span className="text-sky-700 font-bold">
-                    {formatSignedDb(overrides.sideAirBoostDb)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={-4}
-                  max={6}
-                  step={0.1}
-                  value={overrides.sideAirBoostDb}
-                  onChange={(e) =>
-                    onChangeOverride('sideAirBoostDb', Number(e.target.value))
-                  }
-                  className="mastering-fader fader-cyan"
-                />
-              </div>
-
-              {/* Stereo Width % */}
-              <div>
-                <div className="flex justify-between text-xs font-mono mb-1.5">
-                  <span className="text-slate-700 font-sans font-medium">Apertura Estéreo (Side Gain)</span>
-                  <span className="text-sky-700 font-bold">
-                    {overrides.stereoWidthPct}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={160}
-                  step={1}
-                  value={overrides.stereoWidthPct}
-                  onChange={(e) =>
-                    onChangeOverride('stereoWidthPct', Number(e.target.value))
-                  }
-                  className="mastering-fader fader-cyan"
-                />
-              </div>
-            </div>
-
-            {/* Column 2: Surgical De-AI & Anti-Mud EQ */}
-            <div className="rounded-xl mastering-subpanel p-4 flex flex-col gap-3.5">
-              <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
-                <span className="text-xs font-semibold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
-                  <Zap size={13} className="text-sky-600" />
-                  2. Cirugía Sustractiva ("De-AI" & Anti-Mud)
-                </span>
-                <span className="text-[10px] font-mono text-slate-500">
-                  High-Q Notches
-                </span>
-              </div>
-
-              {/* Anti-Mud 280-320Hz */}
-              <div>
-                <div className="flex justify-between text-xs font-mono mb-1.5">
-                  <span className="text-slate-700 font-sans font-medium">Anti-Mud Cut (250–320Hz)</span>
-                  <span className="text-sky-700 font-bold">
-                    {formatSignedDb(overrides.stereoMudCutDb)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={-6}
-                  max={2}
-                  step={0.1}
-                  value={overrides.stereoMudCutDb}
-                  onChange={(e) =>
-                    onChangeOverride('stereoMudCutDb', Number(e.target.value))
-                  }
-                  className="mastering-fader fader-emerald"
-                />
-              </div>
-
-              {/* De-Harshness 3.8kHz */}
-              <div>
-                <div className="flex justify-between text-xs font-mono mb-1.5">
-                  <span className="text-slate-700 font-sans font-medium">
-                    De-Harshness (3.8kHz Metálico IA)
-                  </span>
-                  <span className="text-sky-700 font-bold">
-                    {formatSignedDb(overrides.deHarshnessCutDb)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={-6}
-                  max={2}
-                  step={0.1}
-                  value={overrides.deHarshnessCutDb}
-                  onChange={(e) =>
-                    onChangeOverride('deHarshnessCutDb', Number(e.target.value))
-                  }
-                  className="mastering-fader fader-emerald"
-                />
-                <div className="text-[10.5px] text-slate-500 mt-1">
-                  Limpia la aspereza sintética típica de pistas generadas con IA (Suno/Udio).
-                </div>
-              </div>
-
-              {/* De-Sibilance dinámico */}
-              <div>
-                <div className="flex justify-between text-xs font-mono mb-1.5">
-                  <span className="text-slate-700 font-sans font-medium">
-                    De-Sibilance / Aliasing (
-                    {((overrides.sibilanceFreqHz || 6200) / 1000).toFixed(1)}kHz)
-                  </span>
-                  <span className="text-sky-700 font-bold">
-                    {formatSignedDb(overrides.sibilanceCutDb)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={-6}
-                  max={2}
-                  step={0.1}
-                  value={overrides.sibilanceCutDb}
-                  onChange={(e) =>
-                    onChangeOverride('sibilanceCutDb', Number(e.target.value))
-                  }
-                  className="mastering-fader fader-emerald"
-                />
-              </div>
-
-              {/* Bus Glue Compressor Controls */}
-              <div className="pt-3 border-t border-slate-200 grid grid-cols-3 gap-3">
+              {/* Mono Maker Freq & Stereo Width % */}
+              <div
+                className={`flex flex-col gap-3 transition-opacity ${
+                  toggles.stereoImagerEnabled ? '' : 'opacity-50'
+                }`}
+              >
                 <div>
-                  <div className="text-[10px] font-medium text-slate-500">
-                    Comp Thresh
-                  </div>
-                  <div className="text-xs font-mono font-bold text-slate-900 mb-1.5">
-                    {overrides.compressorThresholdDb} dB
+                  <div className="flex justify-between text-xs font-mono mb-1.5">
+                    <span className="text-slate-700 font-sans font-medium">Mono Maker (Corte Side)</span>
+                    <span className="text-blue-700 font-bold">
+                      {overrides.monoMakerFreq} Hz
+                    </span>
                   </div>
                   <input
                     type="range"
-                    min={-30}
-                    max={-6}
-                    step={0.5}
-                    value={overrides.compressorThresholdDb}
+                    min={40}
+                    max={200}
+                    step={1}
+                    value={overrides.monoMakerFreq}
                     onChange={(e) =>
-                      onChangeOverride(
-                        'compressorThresholdDb',
-                        Number(e.target.value)
-                      )
+                      onChangeOverride('monoMakerFreq', Number(e.target.value))
                     }
-                    className="mastering-fader fader-cyan"
+                    className="mastering-fader"
                   />
+                  <div className="text-[10.5px] text-slate-500 mt-1">
+                    Centra el 100% del sub-bajo y bombo en Mono por debajo de{' '}
+                    {overrides.monoMakerFreq}Hz.
+                  </div>
                 </div>
 
                 <div>
-                  <div className="text-[10px] font-medium text-slate-500">
-                    SSL Ratio
-                  </div>
-                  <div className="text-xs font-mono font-bold text-slate-900 mb-1.5">
-                    {overrides.compressorRatio.toFixed(1)}:1
-                  </div>
-                  <input
-                    type="range"
-                    min={1.2}
-                    max={6.0}
-                    step={0.1}
-                    value={overrides.compressorRatio}
-                    onChange={(e) =>
-                      onChangeOverride('compressorRatio', Number(e.target.value))
-                    }
-                    className="mastering-fader fader-cyan"
-                  />
-                </div>
-
-                <div>
-                  <div className="text-[10px] font-medium text-slate-500">
-                    Parallel Glue
-                  </div>
-                  <div className="text-xs font-mono font-bold text-sky-700 mb-1.5">
-                    {overrides.compressorGlueMixPct}%
+                  <div className="flex justify-between text-xs font-mono mb-1.5">
+                    <span className="text-slate-700 font-sans font-medium">Apertura Estéreo (Side Gain)</span>
+                    <span className="text-sky-700 font-bold">
+                      {overrides.stereoWidthPct}%
+                    </span>
                   </div>
                   <input
                     type="range"
                     min={0}
-                    max={100}
+                    max={160}
                     step={1}
-                    value={overrides.compressorGlueMixPct}
+                    value={overrides.stereoWidthPct}
                     onChange={(e) =>
-                      onChangeOverride(
-                        'compressorGlueMixPct',
-                        Number(e.target.value)
-                      )
+                      onChangeOverride('stereoWidthPct', Number(e.target.value))
                     }
                     className="mastering-fader fader-cyan"
                   />
+                </div>
+              </div>
+
+              {/* Subsonic HPF Toggle + Frequency */}
+              <div className="pt-2.5 border-t border-slate-200 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-700">
+                    Subsonic Rumble HPF ({overrides.highPassFreq} Hz)
+                  </span>
+                  <SectionPowerPill
+                    compact
+                    label="HPF"
+                    enabled={toggles.subsonicHpfEnabled}
+                    onToggle={() => onToggleSection?.('subsonicHpf')}
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={20}
+                  max={50}
+                  step={1}
+                  value={overrides.highPassFreq}
+                  onChange={(e) =>
+                    onChangeOverride('highPassFreq', Number(e.target.value))
+                  }
+                  className={`mastering-fader transition-opacity ${
+                    toggles.subsonicHpfEnabled ? '' : 'opacity-45'
+                  }`}
+                />
+              </div>
+
+              {/* M/S Tonal EQ Sliders */}
+              <div className="pt-2.5 border-t border-slate-200 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-700">
+                    Realce Tonal EQ M/S
+                  </span>
+                  <SectionPowerPill
+                    compact
+                    label="EQ M/S"
+                    enabled={toggles.eqEnabled}
+                    onToggle={() => onToggleSection?.('eq')}
+                  />
+                </div>
+
+                <div
+                  className={`flex flex-col gap-3 transition-opacity ${
+                    toggles.eqEnabled ? '' : 'opacity-50'
+                  }`}
+                >
+                  <div>
+                    <div className="flex justify-between text-xs font-mono mb-1.5">
+                      <span className="text-slate-700 font-sans font-medium">Mid Sub-Bass Punch</span>
+                      <span className="text-blue-700 font-bold">
+                        {formatSignedDb(overrides.midLowPunchDb)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-6}
+                      max={6}
+                      step={0.1}
+                      value={overrides.midLowPunchDb}
+                      onChange={(e) =>
+                        onChangeOverride('midLowPunchDb', Number(e.target.value))
+                      }
+                      className="mastering-fader"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between text-xs font-mono mb-1.5">
+                      <span className="text-slate-700 font-sans font-medium">Mid Vocal Focus (Centro)</span>
+                      <span className="text-blue-700 font-bold">
+                        {formatSignedDb(overrides.midPresenceDb)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-6}
+                      max={6}
+                      step={0.1}
+                      value={overrides.midPresenceDb}
+                      onChange={(e) =>
+                        onChangeOverride('midPresenceDb', Number(e.target.value))
+                      }
+                      className="mastering-fader"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between text-xs font-mono mb-1.5">
+                      <span className="text-slate-700 font-sans font-medium">Side Air Boost (12k–15kHz)</span>
+                      <span className="text-sky-700 font-bold">
+                        {formatSignedDb(overrides.sideAirBoostDb)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-4}
+                      max={6}
+                      step={0.1}
+                      value={overrides.sideAirBoostDb}
+                      onChange={(e) =>
+                        onChangeOverride('sideAirBoostDb', Number(e.target.value))
+                      }
+                      className="mastering-fader fader-cyan"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Column 2: Surgical De-AI & Anti-Mud EQ, Line Killer & Bus Glue */}
+            <div className="rounded-xl mastering-subpanel p-4 flex flex-col gap-3.5">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
+                <span className="text-xs font-semibold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                  <Zap size={13} className="text-sky-600" />
+                  2. Cirugía Sustractiva ("De-AI")
+                </span>
+                <SectionPowerPill
+                  compact
+                  label="EQ"
+                  enabled={toggles.eqEnabled}
+                  onToggle={() => onToggleSection?.('eq')}
+                />
+              </div>
+
+              <div
+                className={`flex flex-col gap-3 transition-opacity ${
+                  toggles.eqEnabled ? '' : 'opacity-50'
+                }`}
+              >
+                {/* Anti-Mud 280-320Hz */}
+                <div>
+                  <div className="flex justify-between text-xs font-mono mb-1.5">
+                    <span className="text-slate-700 font-sans font-medium">Anti-Mud Cut (250–320Hz)</span>
+                    <span className="text-sky-700 font-bold">
+                      {formatSignedDb(overrides.stereoMudCutDb)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-6}
+                    max={2}
+                    step={0.1}
+                    value={overrides.stereoMudCutDb}
+                    onChange={(e) =>
+                      onChangeOverride('stereoMudCutDb', Number(e.target.value))
+                    }
+                    className="mastering-fader fader-emerald"
+                  />
+                </div>
+
+                {/* De-Harshness 3.8kHz */}
+                <div>
+                  <div className="flex justify-between text-xs font-mono mb-1.5">
+                    <span className="text-slate-700 font-sans font-medium">
+                      De-Harshness (3.8kHz Metálico IA)
+                    </span>
+                    <span className="text-sky-700 font-bold">
+                      {formatSignedDb(overrides.deHarshnessCutDb)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-6}
+                    max={2}
+                    step={0.1}
+                    value={overrides.deHarshnessCutDb}
+                    onChange={(e) =>
+                      onChangeOverride('deHarshnessCutDb', Number(e.target.value))
+                    }
+                    className="mastering-fader fader-emerald"
+                  />
+                  <div className="text-[10.5px] text-slate-500 mt-1">
+                    Limpia la aspereza sintética típica de pistas generadas con IA (Suno/Udio).
+                  </div>
+                </div>
+
+                {/* De-Sibilance dinámico */}
+                <div>
+                  <div className="flex justify-between text-xs font-mono mb-1.5">
+                    <span className="text-slate-700 font-sans font-medium">
+                      De-Sibilance / Aliasing (
+                      {((overrides.sibilanceFreqHz || 6200) / 1000).toFixed(1)}kHz)
+                    </span>
+                    <span className="text-sky-700 font-bold">
+                      {formatSignedDb(overrides.sibilanceCutDb)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-6}
+                    max={2}
+                    step={0.1}
+                    value={overrides.sibilanceCutDb}
+                    onChange={(e) =>
+                      onChangeOverride('sibilanceCutDb', Number(e.target.value))
+                    }
+                    className="mastering-fader fader-emerald"
+                  />
+                </div>
+              </div>
+
+              {/* Spectral Line Killer Q=12 Section Toggle & Depth */}
+              <div className="pt-2.5 border-t border-slate-200 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-700">
+                    Line Killer Q=12 ({activeNotchesCount} Notch · {overrides.resonanceKillerPct ?? 100}%)
+                  </span>
+                  <SectionPowerPill
+                    compact
+                    label="Notch"
+                    enabled={toggles.resonanceKillerEnabled}
+                    onToggle={() => onToggleSection?.('resonanceKiller')}
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={150}
+                  step={5}
+                  value={overrides.resonanceKillerPct ?? 100}
+                  onChange={(e) =>
+                    onChangeOverride('resonanceKillerPct', Number(e.target.value))
+                  }
+                  className={`mastering-fader fader-emerald transition-opacity ${
+                    toggles.resonanceKillerEnabled ? '' : 'opacity-45'
+                  }`}
+                />
+              </div>
+
+              {/* Bus Glue Compressor Controls + Power Toggle */}
+              <div className="pt-3 border-t border-slate-200 flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-700">
+                    Bus Glue Compressor
+                  </span>
+                  <SectionPowerPill
+                    compact
+                    label="Comp"
+                    enabled={toggles.compressorEnabled}
+                    onToggle={() => onToggleSection?.('compressor')}
+                  />
+                </div>
+                <div
+                  className={`grid grid-cols-3 gap-3 transition-opacity ${
+                    toggles.compressorEnabled ? '' : 'opacity-45'
+                  }`}
+                >
+                  <div>
+                    <div className="text-[10px] font-medium text-slate-500">
+                      Comp Thresh
+                    </div>
+                    <div className="text-xs font-mono font-bold text-slate-900 mb-1.5">
+                      {overrides.compressorThresholdDb} dB
+                    </div>
+                    <input
+                      type="range"
+                      min={-30}
+                      max={-6}
+                      step={0.5}
+                      value={overrides.compressorThresholdDb}
+                      onChange={(e) =>
+                        onChangeOverride(
+                          'compressorThresholdDb',
+                          Number(e.target.value)
+                        )
+                      }
+                      className="mastering-fader fader-cyan"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="text-[10px] font-medium text-slate-500">
+                      SSL Ratio
+                    </div>
+                    <div className="text-xs font-mono font-bold text-slate-900 mb-1.5">
+                      {overrides.compressorRatio.toFixed(1)}:1
+                    </div>
+                    <input
+                      type="range"
+                      min={1.2}
+                      max={6.0}
+                      step={0.1}
+                      value={overrides.compressorRatio}
+                      onChange={(e) =>
+                        onChangeOverride('compressorRatio', Number(e.target.value))
+                      }
+                      className="mastering-fader fader-cyan"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="text-[10px] font-medium text-slate-500">
+                      Parallel Glue
+                    </div>
+                    <div className="text-xs font-mono font-bold text-sky-700 mb-1.5">
+                      {overrides.compressorGlueMixPct}%
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={overrides.compressorGlueMixPct}
+                      onChange={(e) =>
+                        onChangeOverride(
+                          'compressorGlueMixPct',
+                          Number(e.target.value)
+                        )
+                      }
+                      className="mastering-fader fader-cyan"
+                    />
+                  </div>
                 </div>
               </div>
             </div>
 
             {/* Column 3: Analog Saturation 4x & True Peak Brickwall Ceiling */}
             <div className="rounded-xl mastering-subpanel p-4 flex flex-col gap-3.5">
-              <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
                 <span className="text-xs font-semibold uppercase tracking-wider text-sky-700 flex items-center gap-1.5">
                   <Flame size={13} className="text-sky-600" />
-                  3. Saturación Analógica 4x & Limiter
+                  3. Saturación Analógica 4x
                 </span>
-                <span className="text-[10px] font-mono text-slate-500">
-                  DC Blocker 18Hz
-                </span>
-              </div>
-
-              {/* Saturation Curve Type Selector */}
-              <div className="grid grid-cols-2 gap-2">
-                {SATURATION_MODES.map((mode) => {
-                  const active = overrides.saturationType === mode.id;
-                  return (
-                    <button
-                      key={mode.id}
-                      type="button"
-                      onClick={() => onChangeOverride('saturationType', mode.id)}
-                      className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-sky-50 border-sky-400 text-slate-900 shadow-xs'
-                          : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      <div className={`text-xs font-semibold ${active ? 'text-sky-800' : ''}`}>
-                        {mode.label}
-                      </div>
-                      <div className="text-[10px] text-slate-500 truncate mt-0.5">
-                        {mode.desc}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Tape / Harmonic Drive (%) */}
-              <div>
-                <div className="flex justify-between text-xs font-mono mb-1.5">
-                  <span className="text-slate-700 font-sans font-medium">
-                    Analog Drive (Oversampling 4x)
-                  </span>
-                  <span className="text-sky-700 font-bold">
-                    {overrides.tapeDrivePct}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={80}
-                  step={1}
-                  value={overrides.tapeDrivePct}
-                  onChange={(e) =>
-                    onChangeOverride('tapeDrivePct', Number(e.target.value))
-                  }
-                  className="mastering-fader"
+                <SectionPowerPill
+                  compact
+                  label="Sat 4x"
+                  enabled={toggles.saturationEnabled}
+                  onToggle={() => onToggleSection?.('saturation')}
                 />
               </div>
 
-              {/* Target Loudness LUFS */}
-              <div className="pt-2.5 border-t border-slate-200">
-                <div className="flex justify-between text-xs font-mono mb-1.5">
-                  <span className="text-slate-700 font-sans font-medium">
-                    Target Loudness (Maximizer Push)
-                  </span>
-                  <span className="text-blue-700 font-bold">
-                    {overrides.targetLufs.toFixed(1)} LUFS
-                  </span>
+              <div
+                className={`flex flex-col gap-3.5 transition-opacity ${
+                  toggles.saturationEnabled ? '' : 'opacity-50'
+                }`}
+              >
+                {/* Saturation Curve Type Selector */}
+                <div className="grid grid-cols-2 gap-2">
+                  {SATURATION_MODES.map((mode) => {
+                    const active = overrides.saturationType === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => onChangeOverride('saturationType', mode.id)}
+                        className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-sky-50 border-sky-400 text-slate-900 shadow-xs'
+                            : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <div className={`text-xs font-semibold ${active ? 'text-sky-800' : ''}`}>
+                          {mode.label}
+                        </div>
+                        <div className="text-[10px] text-slate-500 truncate mt-0.5">
+                          {mode.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
-                <input
-                  type="range"
-                  min={-15.0}
-                  max={-7.5}
-                  step={0.5}
-                  value={overrides.targetLufs}
-                  onChange={(e) =>
-                    onChangeOverride('targetLufs', Number(e.target.value))
-                  }
-                  className="mastering-fader"
-                />
+
+                {/* Tape / Harmonic Drive (%) */}
+                <div>
+                  <div className="flex justify-between text-xs font-mono mb-1.5">
+                    <span className="text-slate-700 font-sans font-medium">
+                      Analog Drive (Oversampling 4x)
+                    </span>
+                    <span className="text-sky-700 font-bold">
+                      {overrides.tapeDrivePct}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={80}
+                    step={1}
+                    value={overrides.tapeDrivePct}
+                    onChange={(e) =>
+                      onChangeOverride('tapeDrivePct', Number(e.target.value))
+                    }
+                    className="mastering-fader"
+                  />
+                </div>
               </div>
 
-              {/* True Peak Ceiling dBTP */}
-              <div className="pt-2.5 border-t border-slate-200">
-                <div className="flex justify-between text-xs font-mono mb-1.5">
-                  <span className="text-slate-700 font-sans font-medium">
-                    Brickwall Ceiling (True Peak)
+              {/* Limiter Section Header + Toggle */}
+              <div className="pt-2.5 border-t border-slate-200 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-blue-700">
+                    Maximizer & True Peak Limiter
                   </span>
-                  <span className="text-sky-700 font-bold">
-                    {overrides.ceilingDbTp.toFixed(1)} dBTP
-                  </span>
+                  <SectionPowerPill
+                    compact
+                    label="Limiter"
+                    enabled={toggles.limiterEnabled}
+                    onToggle={() => onToggleSection?.('limiter')}
+                  />
                 </div>
-                <input
-                  type="range"
-                  min={-2.0}
-                  max={-0.1}
-                  step={0.1}
-                  value={overrides.ceilingDbTp}
-                  onChange={(e) =>
-                    onChangeOverride('ceilingDbTp', Number(e.target.value))
-                  }
-                  className="mastering-fader fader-cyan"
-                />
-                <div className="flex justify-between text-[10px] font-mono text-slate-500 mt-1.5">
-                  <span>-1.0 dBTP (Estándar Spotify/Apple)</span>
-                  <span>Lookahead 5.0ms 4x FIR</span>
+
+                <div
+                  className={`flex flex-col gap-3 transition-opacity ${
+                    toggles.limiterEnabled ? '' : 'opacity-45'
+                  }`}
+                >
+                  {/* Target Loudness LUFS */}
+                  <div>
+                    <div className="flex justify-between text-xs font-mono mb-1.5">
+                      <span className="text-slate-700 font-sans font-medium">
+                        Target Loudness (Maximizer Push)
+                      </span>
+                      <span className="text-blue-700 font-bold">
+                        {overrides.targetLufs.toFixed(1)} LUFS
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-15.0}
+                      max={-7.5}
+                      step={0.5}
+                      value={overrides.targetLufs}
+                      onChange={(e) =>
+                        onChangeOverride('targetLufs', Number(e.target.value))
+                      }
+                      className="mastering-fader"
+                    />
+                  </div>
+
+                  {/* True Peak Ceiling dBTP */}
+                  <div>
+                    <div className="flex justify-between text-xs font-mono mb-1.5">
+                      <span className="text-slate-700 font-sans font-medium">
+                        Brickwall Ceiling (True Peak)
+                      </span>
+                      <span className="text-sky-700 font-bold">
+                        {overrides.ceilingDbTp.toFixed(1)} dBTP
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-2.0}
+                      max={-0.1}
+                      step={0.1}
+                      value={overrides.ceilingDbTp}
+                      onChange={(e) =>
+                        onChangeOverride('ceilingDbTp', Number(e.target.value))
+                      }
+                      className="mastering-fader fader-cyan"
+                    />
+                    <div className="flex justify-between text-[10px] font-mono text-slate-500 mt-1.5">
+                      <span>-1.0 dBTP (Estándar Spotify/Apple)</span>
+                      <span>Lookahead 5.0ms 4x FIR</span>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -581,7 +732,22 @@ export const MidSideSurgicalControls: React.FC<
                 </p>
               </div>
 
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {isStemMixActive && (
+                  <span
+                    className={`px-2.5 py-1 rounded-full border text-[10px] font-mono font-semibold ${
+                      hasPendingStemChanges || isMixingStems
+                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                        : 'bg-sky-50 border-sky-200 text-sky-700'
+                    }`}
+                  >
+                    {isMixingStems
+                      ? 'Sincronizando Stems...'
+                      : hasPendingStemChanges
+                      ? 'Cambios pendientes → actualizando Bus'
+                      : 'Bus Master Sincronizado 1:1'}
+                  </span>
+                )}
                 <button
                   type="button"
                   onClick={onToggleKickBassSidechain}
@@ -602,6 +768,8 @@ export const MidSideSurgicalControls: React.FC<
                 >
                   {isMixingStems
                     ? 'Mezclando Stems...'
+                    : isStemMixActive
+                    ? 'Re-Mezclar Stems Ahora'
                     : 'Inyectar Stems al Bus Master'}
                 </button>
               </div>

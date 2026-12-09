@@ -157,9 +157,32 @@ export interface SpectralProfile {
   air: number;
 }
 
+export interface MasteringSectionToggles {
+  subsonicHpfEnabled: boolean;
+  eqEnabled: boolean;
+  resonanceKillerEnabled: boolean;
+  stereoImagerEnabled: boolean;
+  compressorEnabled: boolean;
+  saturationEnabled: boolean;
+  limiterEnabled: boolean;
+}
+
+export type MasteringSectionId =
+  | 'drumLayering'
+  | 'subsonicHpf'
+  | 'eq'
+  | 'resonanceKiller'
+  | 'stereoImager'
+  | 'compressor'
+  | 'saturation'
+  | 'forensicHumanizer'
+  | 'limiter';
+
 export interface MasteringDspChain {
   /** Macro intensity scaling factor (0.0 = true dry bypass, 1.0 = 100% nominal, 1.5 = hot) */
   intensityScale?: number;
+  /** Per-section independent activation toggles (all default to true when omitted) */
+  sectionToggles?: MasteringSectionToggles;
   /** Stage 2: Subsonic High-Pass cutoff (20Hz - 45Hz) */
   highPassFreq: number;
   /** Stage 3: Side-channel High-Pass cutoff forcing bass to 100% Mono (60Hz - 200Hz) */
@@ -260,6 +283,7 @@ export interface SurgicalOverrides {
   resonanceKillerPct: number;
   forensicHumanizer: ForensicHumanizerConfig;
   drumLayering: DrumLayeringConfig;
+  sectionToggles?: MasteringSectionToggles;
 }
 
 export interface AiCriticalEqPoint {

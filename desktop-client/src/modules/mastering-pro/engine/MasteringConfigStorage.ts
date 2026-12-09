@@ -2,6 +2,7 @@ import type {
   MasteringDspChain,
   SurgicalOverrides,
 } from '../types/mastering.types';
+import { normalizeSectionToggles } from '../presets/proPresetsCatalog';
 
 export interface MasteringConfigurationFile {
   schemaVersion: '1.0.0';
@@ -21,6 +22,26 @@ export interface MasteringConfigurationFile {
 
 const STORAGE_KEY_ACTIVE = 'tandao_mastering_pro_active_config_v1';
 
+function normalizeConfigSnapshot(
+  config: MasteringConfigurationFile
+): MasteringConfigurationFile {
+  return {
+    ...config,
+    surgicalOverrides: {
+      ...config.surgicalOverrides,
+      sectionToggles: normalizeSectionToggles(
+        config.surgicalOverrides.sectionToggles
+      ),
+    },
+    effectiveDspChain: {
+      ...config.effectiveDspChain,
+      sectionToggles: normalizeSectionToggles(
+        config.effectiveDspChain.sectionToggles
+      ),
+    },
+  };
+}
+
 /**
  * Guarda instantáneamente toda la configuración activa del módulo Mastering Pro
  * para garantizar que ningún cambio de EQ, Mid/Side, Compresión, Saturación,
@@ -29,16 +50,17 @@ const STORAGE_KEY_ACTIVE = 'tandao_mastering_pro_active_config_v1';
 export function saveActiveMasteringConfigSnapshot(
   config: MasteringConfigurationFile
 ): MasteringConfigurationFile {
+  const normalized = normalizeConfigSnapshot(config);
   try {
-    const serialized = JSON.stringify(config);
+    const serialized = JSON.stringify(normalized);
     localStorage.setItem(STORAGE_KEY_ACTIVE, serialized);
-    if (config.songId) {
-      localStorage.setItem(`${STORAGE_KEY_ACTIVE}:${config.songId}`, serialized);
+    if (normalized.songId) {
+      localStorage.setItem(`${STORAGE_KEY_ACTIVE}:${normalized.songId}`, serialized);
     }
   } catch {
     // Ignore storage quota errors in restricted environments
   }
-  return config;
+  return normalized;
 }
 
 /**
@@ -62,7 +84,7 @@ export function loadActiveMasteringConfigSnapshot(
     ) {
       return null;
     }
-    return parsed;
+    return normalizeConfigSnapshot(parsed);
   } catch {
     return null;
   }
@@ -80,7 +102,7 @@ export function downloadMasteringConfigJsonFile(
       .replace(/\.[^.]+$/, '')
       .replace(/[^a-zA-Z0-9_-]+/g, '_') || 'Master';
   const fileName = `${cleanName}_${config.selectedPresetId}.mastering.json`;
-  const jsonString = JSON.stringify(config, null, 2);
+  const jsonString = JSON.stringify(normalizeConfigSnapshot(config), null, 2);
   const blob = new Blob([jsonString], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -111,5 +133,5 @@ export async function parseMasteringConfigJsonFile(
       'El archivo seleccionado no es una configuración válida de Mastering Pro (.mastering.json).'
     );
   }
-  return parsed;
+  return normalizeConfigSnapshot(parsed);
 }
