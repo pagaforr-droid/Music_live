@@ -1,50 +1,47 @@
 /* ==========================================================================
-   LA NACIÓN DEL LEÓN · Pro-Audio Dark Editorial System
-   Typography inspired by Toontrack Black Friday (Conduit ITC -> Barlow Condensed
-   Light 300 / Bold 700 / ExtraBold 800 + Helvetica Neue 45 Light / 75 Bold -> Inter)
-   Surfaces: Studio Pitch (#09090b) & Matte Charcoal Containers (#18181b / #202024)
-   Ink: Warm Cream (#f4efe6) & Warm Ash (#b5afa5) | Accent: Crimson Ember (#c92a22 / #e04826)
+   LA NACIÓN DEL LEÓN · Architectural Dark-Studio & Pro-Audio Design System
+   Font Triad: Clash Display (Monumental) · Satoshi (UI/Editorial) · Geist Mono
+   Surfaces: Warm Studio Void (#070709) & Double-Bezel Machined Plates (#131318)
+   Single Accent Lock: Molten Vermilion (#c42b16 fill / #f05a38 text/icon)
    ========================================================================== */
 
 .lion-root {
-  --lion-void: #09090b;
-  --lion-obsidian: #111114;
-  --lion-panel: #1a1a1d;
-  --lion-panel-elevated: #222226;
-  --lion-panel-hover: #29292e;
+  --lion-void: #070709;
+  --lion-obsidian: #0d0d11;
+  --lion-shell: rgba(244, 239, 230, 0.028);
+  --lion-core: #131318;
+  --lion-core-elevated: #191920;
 
-  --lion-accent: #d43822;
-  --lion-accent-bright: #e6522e;
-  --lion-crimson: #b91d1d;
-  --lion-crimson-deep: #9e1818;
-  --lion-amber: #e28b3b;
+  --lion-bone: #faf6ef;
+  --lion-cream: #e6e0d6;
+  --lion-ash: #b3ada3;
+  --lion-smoke: #969087;
 
-  --lion-bone: #f4efe6;
-  --lion-cream-soft: #ebe6dc;
-  --lion-ash: #b8b2a8;
-  --lion-smoke: #7c7770;
+  --lion-fill-accent: #c42b16;
+  --lion-fill-accent-hover: #d93822;
+  --lion-fill-accent-press: #9e2111;
+  --lion-text-accent: #f05a38;
 
-  --lion-hair: rgba(244, 239, 230, 0.1);
-  --lion-hair-strong: rgba(244, 239, 230, 0.18);
-  --lion-hair-accent: rgba(212, 56, 34, 0.42);
+  --lion-hair: rgba(250, 246, 239, 0.085);
+  --lion-hair-strong: rgba(250, 246, 239, 0.16);
+  --lion-hair-accent: rgba(240, 90, 56, 0.42);
 
-  /* Toontrack Typography Stack:
-     - Display / Section Headings / Badges: Barlow Condensed (Conduit ITC geometric twin)
-     - UI / Navigation / Card Titles / Body: Helvetica Neue (45 Light / 55 Roman / 75 Bold) + Inter */
-  --lion-f-display: 'Barlow Condensed', 'DIN Condensed', 'Arial Narrow', sans-serif;
-  --lion-f-ui: 'Helvetica Neue', 'Inter', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif;
-  --lion-f-body: 'Helvetica Neue', 'Inter', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif;
+  /* Elite Typography Triad */
+  --lion-f-display: 'Clash Display', 'Outfit', sans-serif;
+  --lion-f-ui: 'Satoshi', 'Geist', 'Plus Jakarta Sans', sans-serif;
+  --lion-f-body: 'Satoshi', 'Geist', 'Plus Jakarta Sans', sans-serif;
+  --lion-f-mono: 'Geist Mono', 'JetBrains Mono', monospace;
 
-  --lion-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
-  --lion-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  /* Fluid Motion Curves (No linear / ease-in-out on UI state transitions) */
+  --lion-bezier-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --lion-bezier-fluid: cubic-bezier(0.32, 0.72, 0, 1);
 
   background-color: var(--lion-void);
   color: var(--lion-bone);
   font-family: var(--lion-f-body);
-  font-weight: 300;
+  font-weight: 400;
   font-size: 16px;
-  line-height: 1.55;
-  letter-spacing: 0.012em;
+  line-height: 1.65;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
@@ -53,345 +50,438 @@
 }
 
 .lion-root ::selection {
-  background-color: var(--lion-accent);
+  background-color: var(--lion-fill-accent);
   color: var(--lion-bone);
 }
 
-/* Override global App.css .tnum Geist Mono so numbers stay in Toontrack typography with tabular figures */
-.lion-root .tnum {
-  font-family: inherit;
-  font-feature-settings: 'tnum' 1;
+/* Precision tabular figures using Geist Mono */
+.lion-root .tnum,
+.lion-root .lion-mono {
+  font-family: var(--lion-f-mono);
   font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1, 'zero' 1;
 }
 
 /* Accessible keyboard focus indicators */
 .lion-root :is(a, button, input, [tabindex='0']):focus-visible {
-  outline: 2px solid var(--lion-accent-bright);
+  outline: 2px solid var(--lion-text-accent);
   outline-offset: 2px;
 }
 
 /* --------------------------------------------------------------------------
-   TYPOGRAPHY CLASSES (Toontrack Conduit ITC + Helvetica Neue Hierarchy)
+   TYPOGRAPHY CLASSES (Same-Family Kinetic Contrast + Editorial Hierarchy)
    -------------------------------------------------------------------------- */
 
-/* Sleek Condensed Display — Conduit ITC Light (300) default, <b>/<strong> snaps to ExtraBold (800) */
-.lion-display {
+.lion-display-hero {
   font-family: var(--lion-f-display);
-  font-weight: 300;
-  font-style: normal;
-  text-transform: uppercase;
-  letter-spacing: 0.032em;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  word-spacing: 0.04em;
   line-height: 0.94;
-  font-variant-numeric: tabular-nums;
+  font-size: clamp(2.85rem, 6.6vw, 5.6rem);
   text-wrap: balance;
+  color: var(--lion-bone);
 }
 
-.lion-display strong,
-.lion-display b {
-  font-weight: 700;
-  letter-spacing: 0.018em;
-}
-
-/* Condensed Bold/ExtraBold Variant — Toontrack Impact Lockups & Badges */
-.lion-display-bold {
+.lion-display-section {
   font-family: var(--lion-f-display);
-  font-weight: 700;
-  font-style: normal;
-  text-transform: uppercase;
-  letter-spacing: 0.02em;
-  line-height: 0.92;
-  font-variant-numeric: tabular-nums;
-  text-wrap: balance;
-}
-
-/* Hero Monumental Lockup — Crisp Light + Heavy Architectural Contrast */
-.lion-display-xl {
-  font-family: var(--lion-f-display);
-  font-weight: 300;
-  text-transform: uppercase;
-  letter-spacing: 0.025em;
-  line-height: 0.88;
-  font-size: clamp(3.35rem, 8.2vw, 7.75rem);
-  font-variant-numeric: tabular-nums;
-  text-wrap: balance;
-}
-
-.lion-display-xl strong,
-.lion-display-xl b {
-  font-weight: 800;
-  letter-spacing: 0.01em;
-}
-
-/* Section Heading (Matches Toontrack h2/h3 "EZX EXPANSIONS" / "SOFTWARE" Conduit Light) */
-.lion-display-l {
-  font-family: var(--lion-f-display);
-  font-weight: 300;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  line-height: 0.92;
-  font-size: clamp(2.35rem, 4.4vw, 4.1rem);
-  font-variant-numeric: tabular-nums;
-  text-wrap: balance;
-}
-
-.lion-display-l strong,
-.lion-display-l b {
-  font-weight: 700;
-  letter-spacing: 0.02em;
-}
-
-/* Card & Track Titles (Matches Toontrack .product-name Helvetica Neue 75 Bold) */
-.lion-title {
-  font-family: var(--lion-f-ui);
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -0.015em;
-  line-height: 1.25;
+  word-spacing: 0.04em;
+  line-height: 0.98;
+  font-size: clamp(2.15rem, 4.2vw, 3.75rem);
+  text-wrap: balance;
+  color: var(--lion-bone);
+}
+
+.lion-display-colophon {
+  font-family: var(--lion-f-display);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  word-spacing: 0.04em;
+  line-height: 0.92;
+  font-size: clamp(2.4rem, 7vw, 6.2rem);
+  color: var(--lion-bone);
+}
+
+.lion-stroke-word {
+  color: transparent;
+  -webkit-text-stroke: 1.35px rgba(250, 246, 239, 0.62);
+  transition:
+    color 280ms var(--lion-bezier-out),
+    -webkit-text-stroke-color 280ms var(--lion-bezier-out);
+}
+
+.lion-stroke-word:hover,
+.group:hover .lion-stroke-word {
+  color: var(--lion-bone);
+  -webkit-text-stroke-color: var(--lion-bone);
+}
+
+.lion-accent-word {
+  color: var(--lion-text-accent);
+  font-weight: 700;
+}
+
+.lion-title {
+  font-family: var(--lion-f-display);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  word-spacing: 0.03em;
+  line-height: 1.18;
   color: var(--lion-bone);
   text-wrap: balance;
 }
 
-/* Crisp Uppercase Navigation & Metadata Labels (Matches Toontrack Helvetica Neue Light/Roman) */
 .lion-label {
   font-family: var(--lion-f-ui);
   font-weight: 500;
-  font-style: normal;
-  text-transform: uppercase;
-  letter-spacing: 0.11em;
-  line-height: 1.3;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
 }
 
-/* Compact Pro-Audio Tag / Badge (Matches Toontrack "EZDRUMMER EXPANSION" / "56% OFF" Conduit ExtraBold) */
-.lion-badge {
+.lion-eyebrow-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 9999px;
+  padding: 5px 13px;
+  font-family: var(--lion-f-mono);
+  font-size: 10px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.2em;
+  line-height: 1.2;
+  background-color: rgba(250, 246, 239, 0.05);
+  border: 1px solid rgba(250, 246, 239, 0.12);
+  color: var(--lion-cream);
+}
+
+.lion-tag {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-family: var(--lion-f-display);
-  font-weight: 700;
-  font-size: 0.8125rem;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  font-family: var(--lion-f-mono);
+  font-size: 10px;
+  font-weight: 500;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.14em;
   line-height: 1;
-  padding: 5px 11px;
-  border-radius: 5px;
-  background-color: var(--lion-crimson);
+  background-color: rgba(196, 43, 22, 0.18);
+  border: 1px solid rgba(240, 90, 56, 0.34);
   color: var(--lion-bone);
 }
 
-.lion-badge-ember {
-  background-color: var(--lion-accent);
-  color: var(--lion-bone);
+.lion-tag-muted {
+  background-color: rgba(250, 246, 239, 0.06);
+  border: 1px solid rgba(250, 246, 239, 0.13);
+  color: var(--lion-cream);
 }
 
-.lion-badge-subtle {
-  background-color: rgba(244, 239, 230, 0.09);
-  border: 1px solid rgba(244, 239, 230, 0.14);
-  color: var(--lion-cream-soft);
-}
-
-/* Editorial Body Copy (Matches Toontrack p HelveticaNeue 45 Light 16px/24px, .3px tracking) */
 .lion-body {
   font-family: var(--lion-f-body);
-  font-weight: 300;
-  font-size: 16px;
-  line-height: 1.62;
-  letter-spacing: 0.018em;
+  font-weight: 400;
+  font-size: 15.5px;
+  line-height: 1.65;
+  max-width: 62ch;
   color: var(--lion-ash);
   text-wrap: pretty;
 }
 
 .lion-lead {
   font-family: var(--lion-f-body);
-  font-weight: 300;
-  font-size: clamp(1rem, 1.25vw, 1.1875rem);
-  line-height: 1.56;
-  letter-spacing: 0.015em;
-  color: #cbc5bb;
+  font-weight: 400;
+  font-size: clamp(1rem, 1.25vw, 1.15rem);
+  line-height: 1.6;
+  max-width: 58ch;
+  color: var(--lion-cream);
   text-wrap: pretty;
 }
 
 /* --------------------------------------------------------------------------
-   SURFACES & ARCHITECTURAL CONTAINERS (Toontrack .tt-rounded #222222 panels)
+   DOUBLE-BEZEL (DOPPELRAND) MACHINED HARDWARE CONTAINERS & SPOTLIGHT
    -------------------------------------------------------------------------- */
 
-.lion-panel {
-  background-color: var(--lion-panel);
-  border: 1px solid rgba(244, 239, 230, 0.075);
-  border-radius: 24px;
-  box-shadow:
-    inset 0 1px 0 rgba(244, 239, 230, 0.06),
-    0 24px 64px -30px rgba(0, 0, 0, 0.85);
+.lion-bezel-shell {
+  position: relative;
+  padding: 6px;
+  border-radius: 28px;
+  background-color: var(--lion-shell);
+  border: 1px solid rgba(250, 246, 239, 0.085);
+  box-shadow: 0 28px 64px -28px rgba(7, 4, 4, 0.9);
+  transition: border-color 260ms var(--lion-bezier-out);
 }
 
-@media (min-width: 1024px) {
-  .lion-panel {
+@media (min-width: 640px) {
+  .lion-bezel-shell {
+    padding: 8px;
     border-radius: 32px;
   }
 }
 
-.lion-card {
-  background-color: var(--lion-panel-elevated);
-  border: 1px solid rgba(244, 239, 230, 0.075);
-  border-radius: 18px;
-  box-shadow: inset 0 1px 0 rgba(244, 239, 230, 0.045);
-  transition:
-    border-color 240ms var(--lion-ease),
-    background-color 240ms var(--lion-ease),
-    transform 240ms var(--lion-spring);
+.lion-bezel-shell:hover {
+  border-color: rgba(250, 246, 239, 0.14);
 }
 
-.lion-card:hover {
-  border-color: rgba(244, 239, 230, 0.16);
-  background-color: var(--lion-panel-hover);
-}
-
-/* Subtle analog 35mm film grain overlay */
-.lion-grain {
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
-  background-size: 180px 180px;
-  opacity: 0.055;
-  mix-blend-mode: overlay;
-  pointer-events: none;
-}
-
-/* --------------------------------------------------------------------------
-   NAVIGATION & TOONTRACK FROSTED SUBMENU BAR
-   -------------------------------------------------------------------------- */
-
-.lion-header-glass {
-  background-color: rgba(11, 11, 14, 0.82);
-  backdrop-filter: saturate(180%) blur(20px);
-  -webkit-backdrop-filter: saturate(180%) blur(20px);
-  border-bottom: 1px solid rgba(244, 239, 230, 0.09);
-  transition:
-    background-color 220ms var(--lion-ease),
-    border-color 220ms var(--lion-ease);
-}
-
-.lion-header-glass[data-scrolled='true'] {
-  background-color: rgba(9, 9, 11, 0.92);
-  border-bottom-color: rgba(244, 239, 230, 0.14);
-}
-
-.lion-nav-link {
+.lion-bezel-core {
   position: relative;
-  display: inline-flex;
-  align-items: center;
-  padding: 8px 2px;
-  font-family: var(--lion-f-ui);
-  font-weight: 400;
-  font-size: 12.5px;
-  letter-spacing: 0.11em;
-  text-transform: uppercase;
-  color: rgba(244, 239, 230, 0.78);
-  transition: color 200ms var(--lion-ease);
+  z-index: 1;
+  border-radius: 22px;
+  background: linear-gradient(180deg, #17171d 0%, #111116 100%);
+  border: 1px solid rgba(250, 246, 239, 0.065);
+  box-shadow: inset 0 1px 0 rgba(250, 246, 239, 0.11);
 }
 
-.lion-nav-link::after {
+@media (min-width: 640px) {
+  .lion-bezel-core {
+    border-radius: 24px;
+  }
+}
+
+/* Compact Double-Bezel variant for photos & secondary bento media */
+.lion-bezel-slim {
+  position: relative;
+  padding: 5px;
+  border-radius: 22px;
+  background-color: var(--lion-shell);
+  border: 1px solid rgba(250, 246, 239, 0.085);
+  box-shadow: 0 20px 48px -24px rgba(7, 4, 4, 0.85);
+  transition: border-color 260ms var(--lion-bezier-out);
+}
+
+.lion-bezel-slim:hover {
+  border-color: rgba(250, 246, 239, 0.2);
+}
+
+.lion-bezel-slim-core {
+  position: relative;
+  z-index: 1;
+  border-radius: 17px;
+  background-color: var(--lion-core);
+  border: 1px solid rgba(250, 246, 239, 0.06);
+  overflow: hidden;
+}
+
+/* Cursor-tracked ambient border spotlight (driven purely by CSS vars) */
+.lion-spotlight {
+  overflow: hidden;
+}
+
+.lion-spotlight::before {
   content: '';
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 1.5px;
-  background-color: var(--lion-accent-bright);
-  transform: scaleX(0);
-  transform-origin: center;
-  transition: transform 240ms var(--lion-ease);
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    420px circle at var(--spot-x, 50%) var(--spot-y, 0%),
+    rgba(240, 90, 56, 0.15),
+    transparent 65%
+  );
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+  transition: opacity 280ms var(--lion-bezier-out);
 }
 
-.lion-nav-link:hover,
-.lion-nav-link[data-active='true'] {
-  color: var(--lion-bone);
-}
-
-.lion-nav-link:hover::after,
-.lion-nav-link[data-active='true']::after {
-  transform: scaleX(1);
+.lion-spotlight:hover::before {
+  opacity: 1;
 }
 
 /* --------------------------------------------------------------------------
-   BUTTONS (Toontrack Pill Geometry: border-radius 9999px, Helvetica Neue Roman)
+   FIXED 35MM ANALOG FILM GRAIN OVERLAY (Viewport-locked, zero scroll jank)
    -------------------------------------------------------------------------- */
 
-/* Primary Pill CTA — Studio Crimson-Ember */
-.lion-btn-ember {
+.lion-grain-fixed {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  pointer-events: none;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.86' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+  opacity: 0.038;
+  mix-blend-mode: overlay;
+}
+
+/* --------------------------------------------------------------------------
+   FLOATING FLUID ISLAND NAVIGATION (Only fixed elements use backdrop-blur)
+   -------------------------------------------------------------------------- */
+
+.lion-island-nav {
+  background-color: rgba(12, 12, 16, 0.76);
+  backdrop-filter: saturate(180%) blur(22px);
+  -webkit-backdrop-filter: saturate(180%) blur(22px);
+  border: 1px solid rgba(250, 246, 239, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(250, 246, 239, 0.1),
+    0 20px 44px -18px rgba(0, 0, 0, 0.85);
+  transition:
+    background-color 260ms var(--lion-bezier-fluid),
+    border-color 260ms var(--lion-bezier-fluid),
+    box-shadow 260ms var(--lion-bezier-fluid);
+}
+
+.lion-island-nav[data-scrolled='true'] {
+  background-color: rgba(10, 10, 14, 0.9);
+  border-color: rgba(250, 246, 239, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(250, 246, 239, 0.12),
+    0 24px 52px -18px rgba(0, 0, 0, 0.92);
+}
+
+.lion-glass-overlay {
+  background-color: rgba(7, 7, 9, 0.92);
+  backdrop-filter: saturate(160%) blur(28px);
+  -webkit-backdrop-filter: saturate(160%) blur(28px);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .lion-island-nav,
+  .lion-island-nav[data-scrolled='true'],
+  .lion-glass-overlay {
+    background-color: #111116;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* Morphing 2-line hamburger -> X */
+.lion-burger-line {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 16px;
+  height: 1.5px;
+  border-radius: 9999px;
+  background-color: var(--lion-bone);
+  transform-origin: center;
+  transition: transform 320ms var(--lion-bezier-fluid), opacity 220ms var(--lion-bezier-out);
+}
+
+/* --------------------------------------------------------------------------
+   BUTTON-IN-BUTTON KINETIC PILL CTAS
+   -------------------------------------------------------------------------- */
+
+.lion-cta-primary,
+.lion-cta-secondary {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 14px;
   min-height: 48px;
-  padding: 12px 30px;
+  padding: 6px 6px 6px 22px;
   border-radius: 9999px;
-  background-color: var(--lion-accent);
-  color: var(--lion-bone);
-  border: 1px solid rgba(255, 255, 255, 0.08);
   font-family: var(--lion-f-ui);
   font-weight: 500;
-  font-size: 14px;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
+  font-size: 13.5px;
+  letter-spacing: 0.02em;
   line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
-  box-shadow: 0 12px 28px -12px rgba(212, 56, 34, 0.55);
   transition:
-    background-color 220ms var(--lion-ease),
-    box-shadow 220ms var(--lion-ease),
-    transform 180ms var(--lion-spring);
+    background-color 240ms var(--lion-bezier-fluid),
+    border-color 240ms var(--lion-bezier-fluid),
+    box-shadow 240ms var(--lion-bezier-fluid),
+    transform 180ms var(--lion-bezier-out);
 }
 
-.lion-btn-ember:hover:not(:disabled) {
-  background-color: var(--lion-accent-bright);
-  box-shadow: 0 14px 32px -10px rgba(230, 82, 46, 0.65);
-  transform: translateY(-1px);
+.lion-cta-primary {
+  background-color: var(--lion-fill-accent);
+  color: var(--lion-bone);
+  border: 1px solid rgba(250, 246, 239, 0.14);
+  box-shadow: 0 12px 30px -12px rgba(196, 43, 22, 0.65);
 }
 
-.lion-btn-ember:active:not(:disabled) {
-  background-color: var(--lion-crimson-deep);
-  transform: scale(0.975);
+.lion-cta-primary:hover:not(:disabled) {
+  background-color: var(--lion-fill-accent-hover);
+  box-shadow: 0 16px 36px -12px rgba(217, 56, 34, 0.72);
 }
 
-.lion-btn-ember:disabled {
+.lion-cta-primary:active:not(:disabled) {
+  background-color: var(--lion-fill-accent-press);
+  transform: scale(0.98);
+}
+
+.lion-cta-secondary {
+  background-color: rgba(250, 246, 239, 0.055);
+  color: var(--lion-bone);
+  border: 1px solid rgba(250, 246, 239, 0.18);
+}
+
+.lion-cta-secondary:hover:not(:disabled) {
+  background-color: rgba(250, 246, 239, 0.1);
+  border-color: rgba(250, 246, 239, 0.34);
+}
+
+.lion-cta-secondary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.lion-cta-primary:disabled,
+.lion-cta-secondary:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
 
-/* Secondary Neutral Pill CTA (Inspired by Toontrack #707070 -> #b91d1d hover pill) */
-.lion-btn-wire {
+.lion-cta-pod {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  min-height: 46px;
-  padding: 11px 26px;
+  width: 34px;
+  height: 34px;
   border-radius: 9999px;
-  background-color: rgba(244, 239, 230, 0.07);
-  color: var(--lion-bone);
-  border: 1px solid rgba(244, 239, 230, 0.18);
-  font-family: var(--lion-f-ui);
-  font-weight: 400;
-  font-size: 13.5px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  line-height: 1;
-  cursor: pointer;
-  transition:
-    border-color 220ms var(--lion-ease),
-    color 220ms var(--lion-ease),
-    background-color 220ms var(--lion-ease),
-    transform 180ms var(--lion-spring);
+  flex-shrink: 0;
+  transition: transform 280ms var(--lion-bezier-fluid), background-color 240ms var(--lion-bezier-out);
 }
 
-.lion-btn-wire:hover:not(:disabled) {
-  border-color: var(--lion-crimson);
+.lion-cta-primary .lion-cta-pod {
+  background-color: rgba(7, 7, 9, 0.28);
   color: var(--lion-bone);
-  background-color: var(--lion-crimson);
-  transform: translateY(-1px);
 }
 
-.lion-btn-wire:active:not(:disabled) {
-  background-color: var(--lion-crimson-deep);
-  transform: scale(0.975);
+.lion-cta-secondary .lion-cta-pod {
+  background-color: rgba(250, 246, 239, 0.1);
+  color: var(--lion-bone);
 }
+
+.lion-cta-primary:hover:not(:disabled) .lion-cta-pod,
+.lion-cta-secondary:hover:not(:disabled) .lion-cta-pod {
+  transform: translate3d(2px, -2px, 0) scale(1.05);
+}
+
+/* --------------------------------------------------------------------------
+   GPU-SAFE EQUALIZER BARS (transform: scaleY only)
+   -------------------------------------------------------------------------- */
+
+@keyframes lionEq1 {
+  0%, 100% { transform: scaleY(0.28); }
+  50% { transform: scaleY(1); }
+}
+
+@keyframes lionEq2 {
+  0%, 100% { transform: scaleY(0.9); }
+  45% { transform: scaleY(0.25); }
+  80% { transform: scaleY(0.7); }
+}
+
+@keyframes lionEq3 {
+  0%, 100% { transform: scaleY(0.45); }
+  40% { transform: scaleY(0.95); }
+  75% { transform: scaleY(0.22); }
+}
+
+.lion-eq-bar {
+  width: 2.5px;
+  height: 14px;
+  border-radius: 9999px;
+  background-color: currentColor;
+  transform-origin: bottom;
+}
+
+.lion-eq-1 { animation: lionEq1 0.72s cubic-bezier(0.32, 0.72, 0, 1) infinite; }
+.lion-eq-2 { animation: lionEq2 0.62s cubic-bezier(0.32, 0.72, 0, 1) infinite 0.08s; }
+.lion-eq-3 { animation: lionEq3 0.8s cubic-bezier(0.32, 0.72, 0, 1) infinite 0.16s; }
 
 /* --------------------------------------------------------------------------
    VINYL SLEEVE + PROTRUDING SPINNING LP
@@ -413,32 +503,28 @@
     conic-gradient(
       from 30deg,
       rgba(255, 255, 255, 0) 0deg,
-      rgba(255, 255, 255, 0.09) 30deg,
-      rgba(255, 255, 255, 0) 68deg 180deg,
-      rgba(212, 56, 34, 0.16) 212deg,
+      rgba(255, 255, 255, 0.085) 28deg,
+      rgba(255, 255, 255, 0) 64deg 180deg,
+      rgba(240, 90, 56, 0.18) 212deg,
       rgba(255, 255, 255, 0) 252deg
     ),
-    repeating-radial-gradient(circle, #0d0d10 0 1.5px, #1c1c20 1.5px 4px);
+    repeating-radial-gradient(circle, #0b0b0e 0 1.5px, #1c1c22 1.5px 4px);
   box-shadow:
-    0 0 0 1px rgba(244, 239, 230, 0.12),
+    0 0 0 1px rgba(250, 246, 239, 0.11),
     0 28px 54px -18px rgba(0, 0, 0, 0.9);
-  transform: translateX(28%);
-  transition: transform 680ms var(--lion-spring);
+  transform: translate3d(24%, 0, 0);
+  transition: transform 680ms var(--lion-bezier-out);
   z-index: 1;
 }
 
 .lion-vinyl-wrap:hover .lion-vinyl-disc,
 .lion-vinyl-wrap[data-playing='true'] .lion-vinyl-disc {
-  transform: translateX(44%);
+  transform: translate3d(40%, 0, 0);
 }
 
 @keyframes lionVinylSpin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
 }
 
 .lion-vinyl-rotor {
@@ -451,16 +537,12 @@
 }
 
 /* --------------------------------------------------------------------------
-   CONTINUOUS TOUR MARQUEE (Condensed Light + Bold Pro-Audio Ribbon)
+   CONTINUOUS TOUR MARQUEE (Single Marquee Ribbon on the Page)
    -------------------------------------------------------------------------- */
 
 @keyframes lionTicker {
-  0% {
-    transform: translate3d(0, 0, 0);
-  }
-  100% {
-    transform: translate3d(-50%, 0, 0);
-  }
+  0% { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(-50%, 0, 0); }
 }
 
 .lion-ticker-track {
@@ -470,13 +552,12 @@
   align-items: center;
   width: max-content;
   white-space: nowrap;
-  text-wrap: nowrap;
   font-family: var(--lion-f-display);
-  font-weight: 400;
+  font-weight: 500;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.04em;
   line-height: 1;
-  animation: lionTicker 32s linear infinite;
+  animation: lionTicker 34s linear infinite;
 }
 
 .lion-ticker-item {
@@ -484,12 +565,11 @@
   align-items: center;
   flex-shrink: 0;
   white-space: nowrap;
-  text-wrap: nowrap;
 }
 
 .lion-ticker-wrap {
-  mask-image: linear-gradient(90deg, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
-  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 32px, #000 calc(100% - 32px), transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 32px, #000 calc(100% - 32px), transparent 100%);
 }
 
 .lion-ticker-wrap:hover .lion-ticker-track {
@@ -497,16 +577,15 @@
 }
 
 /* --------------------------------------------------------------------------
-   PRECISION SCRUBBER SLIDERS & SCROLLBAR
+   PRECISION SCRUBBER SLIDERS & SKELETON SHIMMER
    -------------------------------------------------------------------------- */
 
 .lion-root input[type='range'].lion-scrubber {
   -webkit-appearance: none;
   appearance: none;
-  background: rgba(244, 239, 230, 0.16);
+  background: rgba(250, 246, 239, 0.16);
   height: 4px;
   border-radius: 9999px;
-  box-shadow: none;
   cursor: pointer;
 }
 
@@ -516,13 +595,11 @@
   width: 12px;
   height: 12px;
   border-radius: 9999px;
-  background: var(--lion-accent-bright);
+  background: var(--lion-text-accent);
   border: 2px solid var(--lion-bone);
-  box-shadow: 0 0 10px rgba(212, 56, 34, 0.65);
+  box-shadow: 0 0 10px rgba(240, 90, 56, 0.55);
   cursor: pointer;
-  transition:
-    transform 160ms var(--lion-spring),
-    background-color 160ms var(--lion-ease);
+  transition: transform 180ms var(--lion-bezier-out), background-color 180ms var(--lion-bezier-out);
 }
 
 .lion-root input[type='range'].lion-scrubber::-webkit-slider-thumb:hover {
@@ -534,16 +611,47 @@
   width: 12px;
   height: 12px;
   border-radius: 9999px;
-  background: var(--lion-accent-bright);
+  background: var(--lion-text-accent);
   border: 2px solid var(--lion-bone);
-  box-shadow: 0 0 10px rgba(212, 56, 34, 0.65);
+  box-shadow: 0 0 10px rgba(240, 90, 56, 0.55);
   cursor: pointer;
 }
 
+@keyframes lionSkeletonPulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.85; }
+}
+
+.lion-skeleton {
+  background-color: rgba(250, 246, 239, 0.06);
+  border-radius: 12px;
+  animation: lionSkeletonPulse 1.6s cubic-bezier(0.32, 0.72, 0, 1) infinite;
+}
+
 .lion-root ::-webkit-scrollbar-thumb {
-  background: rgba(244, 239, 230, 0.22);
+  background: rgba(250, 246, 239, 0.2);
 }
 
 .lion-root ::-webkit-scrollbar-thumb:hover {
-  background: rgba(212, 56, 34, 0.72);
+  background: rgba(240, 90, 56, 0.72);
+}
+
+/* --------------------------------------------------------------------------
+   REDUCED MOTION SUPPORT
+   -------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .lion-ticker-track,
+  .lion-vinyl-rotor,
+  .lion-eq-1,
+  .lion-eq-2,
+  .lion-eq-3,
+  .lion-skeleton {
+    animation: none;
+  }
+
+  .lion-root,
+  .lion-root * {
+    scroll-behavior: auto;
+  }
 }
