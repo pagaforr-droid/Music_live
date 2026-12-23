@@ -1,30 +1,47 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { motion, useReducedMotion } from 'framer-motion';
+import {
+  motion,
+  useAnimationFrame,
+  useMotionValue,
+  useReducedMotion,
+  useScroll,
+  useSpring,
+  useTransform,
+  useVelocity,
+} from 'framer-motion';
 
 export const ICON_STROKE = 1.35;
 
 export const SPRING_UI = {
   type: 'spring' as const,
-  stiffness: 340,
+  stiffness: 360,
   damping: 30,
-  mass: 0.85,
+  mass: 0.8,
+};
+
+export const SPRING_MAGNETIC = {
+  stiffness: 260,
+  damping: 20,
+  mass: 0.55,
 };
 
 export const EASE_OUT_FLUID = [0.16, 1, 0.3, 1] as const;
 
-export const LionCrestMark: React.FC<{ className?: string }> = ({ className = 'w-8 h-8' }) => (
+export const LionCrestMark: React.FC<{ className?: string }> = ({
+  className = 'w-8 h-8',
+}) => (
   <svg viewBox="0 0 48 48" className={className} aria-hidden="true">
     <polygon
       points="24,2.5 41.5,12.5 44.5,30 33.5,43.5 14.5,43.5 3.5,30 6.5,12.5"
-      fill="#111116"
+      fill="#100e11"
       stroke="#f05a38"
       strokeWidth="1.6"
     />
     <polygon
       points="24,7 37,14.5 39.5,28.5 31,39 17,39 8.5,28.5 11,14.5"
       fill="none"
-      stroke="rgba(250,246,239,0.16)"
+      stroke="rgba(250,246,239,0.18)"
       strokeWidth="0.9"
     />
     <path
@@ -76,7 +93,7 @@ export const DoubleBezel: React.FC<DoubleBezelProps> = ({
   slim = false,
 }) => {
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!spotlight) return;
+    if (!spotlight || e.pointerType === 'touch') return;
     const rect = e.currentTarget.getBoundingClientRect();
     e.currentTarget.style.setProperty('--spot-x', `${e.clientX - rect.left}px`);
     e.currentTarget.style.setProperty('--spot-y', `${e.clientY - rect.top}px`);
@@ -89,15 +106,31 @@ export const DoubleBezel: React.FC<DoubleBezelProps> = ({
         spotlight ? 'lion-spotlight' : ''
       } ${className}`}
     >
-      <div className={`${slim ? 'lion-bezel-slim-core' : 'lion-bezel-core'} ${coreClassName}`}>
+      <div
+        className={`${slim ? 'lion-bezel-slim-core' : 'lion-bezel-core'} ${coreClassName}`}
+      >
         {children}
       </div>
     </div>
   );
 };
 
-interface LionPillButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: 'primary' | 'secondary';
+export type PillVariant =
+  | 'primary'
+  | 'secondary'
+  | 'paper-primary'
+  | 'paper-secondary';
+
+function getPillVariantClass(variant: PillVariant): string {
+  if (variant === 'paper-primary') return 'lion-cta-paper-primary';
+  if (variant === 'paper-secondary') return 'lion-cta-paper-secondary';
+  if (variant === 'secondary') return 'lion-cta-secondary';
+  return 'lion-cta-primary';
+}
+
+interface LionPillButtonProps
+  extends React.ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: PillVariant;
   icon: React.ReactNode;
   children: React.ReactNode;
 }
@@ -112,7 +145,7 @@ export const LionPillButton: React.FC<LionPillButtonProps> = ({
 }) => (
   <button
     type={type}
-    className={`group ${variant === 'primary' ? 'lion-cta-primary' : 'lion-cta-secondary'} ${className}`}
+    className={`group ${getPillVariantClass(variant)} ${className}`}
     {...rest}
   >
     <span>{children}</span>
@@ -123,7 +156,7 @@ export const LionPillButton: React.FC<LionPillButtonProps> = ({
 );
 
 interface LionPillLinkProps {
-  variant?: 'primary' | 'secondary';
+  variant?: PillVariant;
   icon: React.ReactNode;
   children: React.ReactNode;
   className?: string;
@@ -145,7 +178,7 @@ export const LionPillLink: React.FC<LionPillLinkProps> = ({
   rel,
   onClick,
 }) => {
-  const classes = `group ${variant === 'primary' ? 'lion-cta-primary' : 'lion-cta-secondary'} ${className}`;
+  const classes = `group ${getPillVariantClass(variant)} ${className}`;
   const inner = (
     <>
       <span>{children}</span>
@@ -164,7 +197,13 @@ export const LionPillLink: React.FC<LionPillLinkProps> = ({
   }
 
   return (
-    <a href={href} target={target} rel={rel} className={classes} onClick={onClick}>
+    <a
+      href={href}
+      target={target}
+      rel={rel}
+      className={classes}
+      onClick={onClick}
+    >
       {inner}
     </a>
   );
@@ -181,7 +220,7 @@ export const RevealOnScroll: React.FC<RevealOnScrollProps> = ({
   children,
   delay = 0,
   className = '',
-  y = 26,
+  y = 22,
 }) => {
   const reduce = useReducedMotion();
 
@@ -189,8 +228,8 @@ export const RevealOnScroll: React.FC<RevealOnScrollProps> = ({
     <motion.div
       initial={reduce ? false : { opacity: 0, y }}
       whileInView={{ opacity: 1, y: 0 }}
-      viewport={{ once: true, amount: 0.16 }}
-      transition={{ duration: 0.65, delay, ease: EASE_OUT_FLUID }}
+      viewport={{ once: true, amount: 0.14 }}
+      transition={{ duration: 0.58, delay, ease: EASE_OUT_FLUID }}
       className={className}
     >
       {children}
@@ -198,15 +237,348 @@ export const RevealOnScroll: React.FC<RevealOnScrollProps> = ({
   );
 };
 
+interface MagneticActionProps {
+  children: React.ReactNode;
+  strength?: number;
+  className?: string;
+}
+
+export const MagneticAction: React.FC<MagneticActionProps> = ({
+  children,
+  strength = 10,
+  className = '',
+}) => {
+  const reduce = useReducedMotion();
+  const x = useMotionValue(0);
+  const y = useMotionValue(0);
+  const springX = useSpring(x, SPRING_MAGNETIC);
+  const springY = useSpring(y, SPRING_MAGNETIC);
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (reduce || e.pointerType === 'touch') return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = (e.clientX - rect.left) / Math.max(1, rect.width) - 0.5;
+    const relY = (e.clientY - rect.top) / Math.max(1, rect.height) - 0.5;
+    x.set(relX * strength * 2);
+    y.set(relY * strength * 2);
+  };
+
+  const reset = () => {
+    x.set(0);
+    y.set(0);
+  };
+
+  return (
+    <motion.div
+      onPointerMove={handlePointerMove}
+      onPointerLeave={reset}
+      onBlur={reset}
+      style={reduce ? undefined : { x: springX, y: springY }}
+      className={`inline-block ${className}`}
+    >
+      {children}
+    </motion.div>
+  );
+};
+
+interface ScrollProgressSpineProps {
+  className?: string;
+}
+
+export const ScrollProgressSpine: React.FC<ScrollProgressSpineProps> = ({
+  className = '',
+}) => {
+  const reduce = useReducedMotion();
+  const { scrollYProgress } = useScroll();
+  const smoothScale = useSpring(scrollYProgress, {
+    stiffness: 220,
+    damping: 32,
+    restDelta: 0.001,
+  });
+
+  if (reduce) return null;
+
+  return (
+    <div className={`lion-progress-spine ${className}`} aria-hidden="true">
+      <motion.div
+        style={{ scaleY: smoothScale, transformOrigin: 'top' }}
+        className="w-full h-full bg-[#f05a38]"
+      />
+    </div>
+  );
+};
+
+interface VelocityMarqueeRibbonProps {
+  items: string[];
+  badgeLabel?: string;
+  baseSpeedPctPerSec?: number;
+}
+
+export const VelocityMarqueeRibbon: React.FC<VelocityMarqueeRibbonProps> = ({
+  items,
+  badgeLabel = 'EN GIRA',
+  baseSpeedPctPerSec = 2.6,
+}) => {
+  const reduce = useReducedMotion();
+  const isHoveredRef = useRef(false);
+  const progressRef = useRef(0);
+  const xPercent = useMotionValue(0);
+  const transformX = useTransform(xPercent, (val) => `${val}%`);
+
+  const { scrollY } = useScroll();
+  const scrollVelocity = useVelocity(scrollY);
+  const smoothVelocity = useSpring(scrollVelocity, {
+    stiffness: 280,
+    damping: 42,
+    mass: 0.4,
+  });
+
+  useAnimationFrame((_, deltaMs) => {
+    if (reduce || isHoveredRef.current) return;
+    const dt = Math.min(deltaMs, 64) / 1000;
+    const velFactor = Math.max(-12, Math.min(12, smoothVelocity.get() / 220));
+    const speed = baseSpeedPctPerSec + velFactor * 0.55;
+    let next = progressRef.current - speed * dt;
+    while (next <= -50) next += 50;
+    while (next > 0) next -= 50;
+    progressRef.current = next;
+    xPercent.set(next);
+  });
+
+  return (
+    <div
+      className="relative z-10 h-12 bg-[#0b0a0b] flex items-center overflow-hidden border-y border-[rgba(250,246,239,0.1)]"
+      onMouseEnter={() => {
+        isHoveredRef.current = true;
+      }}
+      onMouseLeave={() => {
+        isHoveredRef.current = false;
+      }}
+    >
+      <div className="bg-[#c43214] text-[#faf6ef] lion-mono text-[10px] font-semibold tracking-[0.2em] px-5 sm:px-7 h-full flex items-center shrink-0 z-10 whitespace-nowrap">
+        {badgeLabel}
+      </div>
+      <div className="lion-ticker-wrap flex-1 min-w-0 overflow-hidden flex items-center h-full">
+        <motion.div
+          style={reduce ? undefined : { x: transformX }}
+          className="lion-ticker-track text-[16px] sm:text-[18px]"
+        >
+          {[...items, ...items].map((text, idx) => (
+            <span key={idx} className="lion-ticker-item">
+              <span className="px-6 text-[#faf6ef]/90">{text}</span>
+              <span className="lion-mono text-[#f05a38] text-[11px]">//</span>
+            </span>
+          ))}
+        </motion.div>
+      </div>
+    </div>
+  );
+};
+
+interface AlbumVinylPlateProps {
+  coverUrl: string;
+  title: string;
+  catalogId?: string;
+  isPlaying?: boolean;
+  active?: boolean;
+  size?: 'md' | 'lg';
+  tone?: 'dark' | 'paper';
+  className?: string;
+}
+
+export const AlbumVinylPlate: React.FC<AlbumVinylPlateProps> = ({
+  coverUrl,
+  title,
+  catalogId,
+  isPlaying = false,
+  active = false,
+  size = 'lg',
+  tone = 'paper',
+  className = '',
+}) => {
+  const reduce = useReducedMotion();
+  const rotateX = useMotionValue(0);
+  const rotateY = useMotionValue(0);
+  const sleeveRef = useRef<HTMLDivElement | null>(null);
+
+  const springRx = useSpring(rotateX, { stiffness: 220, damping: 24 });
+  const springRy = useSpring(rotateY, { stiffness: 220, damping: 24 });
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (reduce || e.pointerType === 'touch') return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nx = (e.clientX - rect.left) / Math.max(1, rect.width) - 0.5;
+    const ny = (e.clientY - rect.top) / Math.max(1, rect.height) - 0.5;
+    rotateX.set(-ny * 10);
+    rotateY.set(nx * 10);
+    sleeveRef.current?.style.setProperty('--sheen-x', `${(nx + 0.5) * 100}%`);
+    sleeveRef.current?.style.setProperty('--sheen-y', `${(ny + 0.5) * 100}%`);
+  };
+
+  const resetTilt = () => {
+    rotateX.set(0);
+    rotateY.set(0);
+  };
+
+  const dimensions =
+    size === 'md'
+      ? 'w-44 h-44 sm:w-48 sm:h-48'
+      : 'w-52 h-52 sm:w-64 sm:h-64 xl:w-72 xl:h-72';
+
+  const borderClass =
+    tone === 'paper'
+      ? 'border-[rgba(14,13,12,0.18)] shadow-[0_26px_54px_-16px_rgba(14,13,12,0.34)]'
+      : 'border-[rgba(250,246,239,0.16)] shadow-[0_26px_54px_-16px_rgba(0,0,0,0.88)]';
+
+  return (
+    <div
+      className={`lion-vinyl-wrap ${dimensions} ${className}`}
+      data-playing={isPlaying ? 'true' : 'false'}
+      onPointerMove={handlePointerMove}
+      onPointerLeave={resetTilt}
+    >
+      {/* Spinning Protruding 12" Vinyl Disc */}
+      <div className="lion-vinyl-disc flex items-center justify-center">
+        <div className="lion-vinyl-rotor w-full h-full rounded-full flex items-center justify-center relative">
+          <div
+            className="w-[34%] h-[34%] rounded-full border-4 border-[#0a0a0d] bg-cover bg-center shadow-inner"
+            style={{ backgroundImage: `url(${coverUrl})` }}
+          />
+          <div className="w-3 h-3 rounded-full bg-[#f2ece1] border border-[#b8290e] absolute" />
+        </div>
+      </div>
+
+      {/* 3D Interactive Sleeve */}
+      <motion.div
+        ref={sleeveRef}
+        style={
+          reduce
+            ? undefined
+            : {
+                rotateX: springRx,
+                rotateY: springRy,
+                transformStyle: 'preserve-3d',
+              }
+        }
+        className={`relative z-10 w-full h-full rounded-xl bg-[#0e0d0c] border overflow-hidden ${borderClass}`}
+      >
+        <img
+          src={coverUrl}
+          alt={title}
+          className="w-full h-full object-cover"
+        />
+        <div
+          className="pointer-events-none absolute inset-0 opacity-30 mix-blend-overlay transition-opacity duration-200"
+          style={{
+            background:
+              'radial-gradient(240px circle at var(--sheen-x, 30%) var(--sheen-y, 25%), rgba(255,255,255,0.55), transparent 65%)',
+          }}
+        />
+        {catalogId && (
+          <span className="absolute top-3 left-3 lion-mono text-[9.5px] tracking-[0.14em] px-2.5 py-1 rounded-full bg-[#070606]/80 text-[#faf6ef] border border-[rgba(250,246,239,0.16)]">
+            {catalogId}
+          </span>
+        )}
+        {active && (
+          <span className="absolute bottom-3 left-3 inline-flex items-center gap-1.5 lion-mono text-[9.5px] tracking-[0.14em] px-2.5 py-1 rounded-full bg-[#b8290e] text-[#faf6ef]">
+            <EqBars active={isPlaying} />
+            <span>{isPlaying ? 'SONANDO' : 'ACTIVO'}</span>
+          </span>
+        )}
+      </motion.div>
+    </div>
+  );
+};
+
+interface EditorialChapterHeaderProps {
+  indexLabel: string;
+  title: string;
+  accentWord?: string;
+  serifSubtitle?: string;
+  tone?: 'dark' | 'paper';
+  rightSlot?: React.ReactNode;
+  className?: string;
+}
+
+export const EditorialChapterHeader: React.FC<EditorialChapterHeaderProps> = ({
+  indexLabel,
+  title,
+  accentWord,
+  serifSubtitle,
+  tone = 'dark',
+  rightSlot,
+  className = '',
+}) => {
+  const isPaper = tone === 'paper';
+
+  return (
+    <RevealOnScroll className={`space-y-6 ${className}`}>
+      <div
+        className={`flex flex-wrap items-center justify-between gap-3 pb-3 border-b ${
+          isPaper
+            ? 'border-[rgba(14,13,12,0.16)]'
+            : 'border-[rgba(250,246,239,0.12)]'
+        }`}
+      >
+        <span
+          className={`lion-catalog-stamp ${
+            isPaper ? 'text-[#b8290e]' : 'text-[#f05a38]'
+          }`}
+        >
+          {indexLabel}
+        </span>
+        <span
+          className={`lion-mono text-[10px] tracking-[0.16em] uppercase ${
+            isPaper ? 'text-[#554f48]' : 'text-[#969087]'
+          }`}
+        >
+          LA NACIÓN DEL LEÓN · ARCHIVO OFICIAL
+        </span>
+      </div>
+
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+        <div className="space-y-3 min-w-0">
+          <h2
+            className={`lion-arena-section ${
+              isPaper ? 'text-[#0e0d0c]' : 'text-[#faf6ef]'
+            }`}
+          >
+            {title}{' '}
+            {accentWord && (
+              <span
+                className={isPaper ? 'lion-stroke-ink' : 'text-[#f05a38]'}
+              >
+                {accentWord}
+              </span>
+            )}
+          </h2>
+          {serifSubtitle && (
+            <p
+              className={`lion-serif-editorial text-xl sm:text-2xl max-w-2xl ${
+                isPaper ? 'text-[#554f48]' : 'text-[#e6e0d6]'
+              }`}
+            >
+              {serifSubtitle}
+            </p>
+          )}
+        </div>
+        {rightSlot && <div className="shrink-0">{rightSlot}</div>}
+      </div>
+    </RevealOnScroll>
+  );
+};
+
 interface AcousticDeckCanvasProps {
   sampleFrequencyBins: (binCount: number, phase: number) => Float32Array;
   isPlaying: boolean;
+  tone?: 'dark' | 'paper';
   className?: string;
 }
 
 export const AcousticDeckCanvas: React.FC<AcousticDeckCanvasProps> = ({
   sampleFrequencyBins,
   isPlaying,
+  tone = 'dark',
   className = '',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -239,8 +611,10 @@ export const AcousticDeckCanvas: React.FC<AcousticDeckCanvasProps> = ({
     const drawFrame = () => {
       ctx.clearRect(0, 0, width, height);
 
-      // Subtle reference hairlines (-12 dB / -24 dB)
-      ctx.fillStyle = 'rgba(250, 246, 239, 0.05)';
+      ctx.fillStyle =
+        tone === 'paper'
+          ? 'rgba(14, 13, 12, 0.08)'
+          : 'rgba(250, 246, 239, 0.05)';
       ctx.fillRect(0, Math.round(height * 0.35), width, 1);
       ctx.fillRect(0, Math.round(height * 0.68), width, 1);
 
@@ -248,32 +622,54 @@ export const AcousticDeckCanvas: React.FC<AcousticDeckCanvasProps> = ({
       const bins = sampleFrequencyBins(bars, phase);
       const effectiveBars = width < 380 ? 32 : bars;
       const gap = width < 380 ? 3 : 3.5;
-      const barW = Math.max(2, (width - gap * (effectiveBars - 1)) / effectiveBars);
+      const barW = Math.max(
+        2,
+        (width - gap * (effectiveBars - 1)) / effectiveBars
+      );
 
       for (let i = 0; i < effectiveBars; i++) {
-        const binIdx = Math.min(bars - 1, Math.floor((i / effectiveBars) * bars));
+        const binIdx = Math.min(
+          bars - 1,
+          Math.floor((i / effectiveBars) * bars)
+        );
         const raw = bins[binIdx] || 0;
-        // Sculpted idle studio envelope so the scope always reads as live hardware
-        const centerShape = 1 - Math.abs((i / (effectiveBars - 1)) * 2 - 1) * 0.58;
-        const idleFloor = (0.14 + Math.abs(Math.sin(i * 0.36 + phase)) * 0.34) * centerShape;
-        const val = Math.max(0.08, Math.min(1, isPlaying ? raw : Math.max(raw * 1.4, idleFloor)));
+        const centerShape =
+          1 - Math.abs((i / (effectiveBars - 1)) * 2 - 1) * 0.58;
+        const idleFloor =
+          (0.14 + Math.abs(Math.sin(i * 0.36 + phase)) * 0.34) * centerShape;
+        const val = Math.max(
+          0.08,
+          Math.min(1, isPlaying ? raw : Math.max(raw * 1.4, idleFloor))
+        );
 
         if (val > peaks[binIdx]) {
           peaks[binIdx] = val;
         } else {
-          peaks[binIdx] = Math.max(val, peaks[binIdx] - (isPlaying ? 0.014 : 0.008));
+          peaks[binIdx] = Math.max(
+            val,
+            peaks[binIdx] - (isPlaying ? 0.014 : 0.008)
+          );
         }
 
         const x = i * (barW + gap);
         const barH = Math.max(4, val * (height - 8));
         const y = height - barH;
 
-        ctx.fillStyle =
-          val > 0.62
-            ? 'rgba(240, 90, 56, 0.94)'
-            : i % 4 === 0
-              ? `rgba(250, 246, 239, ${isPlaying ? 0.78 : 0.36})`
-              : `rgba(240, 90, 56, ${isPlaying ? 0.62 : 0.34})`;
+        if (tone === 'paper') {
+          ctx.fillStyle =
+            val > 0.6
+              ? 'rgba(184, 41, 14, 0.92)'
+              : i % 4 === 0
+                ? `rgba(14, 13, 12, ${isPlaying ? 0.78 : 0.38})`
+                : `rgba(184, 41, 14, ${isPlaying ? 0.56 : 0.28})`;
+        } else {
+          ctx.fillStyle =
+            val > 0.62
+              ? 'rgba(240, 90, 56, 0.94)'
+              : i % 4 === 0
+                ? `rgba(250, 246, 239, ${isPlaying ? 0.78 : 0.36})`
+                : `rgba(240, 90, 56, ${isPlaying ? 0.62 : 0.34})`;
+        }
 
         if (typeof ctx.roundRect === 'function') {
           ctx.beginPath();
@@ -284,7 +680,14 @@ export const AcousticDeckCanvas: React.FC<AcousticDeckCanvasProps> = ({
         }
 
         const peakY = Math.max(1, height - peaks[binIdx] * (height - 8) - 3);
-        ctx.fillStyle = isPlaying ? 'rgba(250, 246, 239, 0.9)' : 'rgba(250, 246, 239, 0.42)';
+        ctx.fillStyle =
+          tone === 'paper'
+            ? isPlaying
+              ? 'rgba(14, 13, 12, 0.85)'
+              : 'rgba(14, 13, 12, 0.36)'
+            : isPlaying
+              ? 'rgba(250, 246, 239, 0.9)'
+              : 'rgba(250, 246, 239, 0.42)';
         ctx.fillRect(x, peakY, barW, 1.5);
       }
     };
@@ -324,10 +727,13 @@ export const AcousticDeckCanvas: React.FC<AcousticDeckCanvasProps> = ({
       ro?.disconnect();
       window.removeEventListener('resize', resize);
     };
-  }, [isPlaying, sampleFrequencyBins, reduce]);
+  }, [isPlaying, sampleFrequencyBins, reduce, tone]);
 
   return (
-    <div className={`relative w-full h-12 overflow-hidden ${className}`} aria-hidden="true">
+    <div
+      className={`relative w-full h-12 overflow-hidden ${className}`}
+      aria-hidden="true"
+    >
       <canvas ref={canvasRef} className="block w-full h-full" />
     </div>
   );
@@ -337,7 +743,9 @@ interface ShowCountdownTelemetryProps {
   eventDate: string;
 }
 
-export const ShowCountdownTelemetry: React.FC<ShowCountdownTelemetryProps> = ({ eventDate }) => {
+export const ShowCountdownTelemetry: React.FC<ShowCountdownTelemetryProps> = ({
+  eventDate,
+}) => {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -350,20 +758,32 @@ export const ShowCountdownTelemetry: React.FC<ShowCountdownTelemetryProps> = ({ 
     const diff = Number.isNaN(target) ? 0 : Math.max(0, target - now);
     const totalSec = Math.floor(diff / 1000);
     return [
-      { value: String(Math.floor(totalSec / 86400)).padStart(2, '0'), unit: 'DÍAS', active: false },
-      { value: String(Math.floor((totalSec % 86400) / 3600)).padStart(2, '0'), unit: 'HRS', active: false },
-      { value: String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0'), unit: 'MIN', active: false },
+      {
+        value: String(Math.floor(totalSec / 86400)).padStart(2, '0'),
+        unit: 'DÍAS',
+        active: false,
+      },
+      {
+        value: String(Math.floor((totalSec % 86400) / 3600)).padStart(2, '0'),
+        unit: 'HRS',
+        active: false,
+      },
+      {
+        value: String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0'),
+        unit: 'MIN',
+        active: false,
+      },
       { value: String(totalSec % 60).padStart(2, '0'), unit: 'SEG', active: true },
     ];
   }, [eventDate, now]);
 
   return (
-    <div className="grid grid-cols-4 gap-2 pt-1" aria-label="Cuenta regresiva al próximo concierto">
+    <div
+      className="grid grid-cols-4 divide-x divide-[rgba(250,246,239,0.12)] border border-[rgba(250,246,239,0.12)] rounded-xl overflow-hidden bg-[#0a090a]"
+      aria-label="Cuenta regresiva al próximo concierto"
+    >
       {slots.map((slot) => (
-        <div
-          key={slot.unit}
-          className="rounded-xl bg-[#0b0b0f] border border-[rgba(250,246,239,0.08)] py-2 px-1 text-center"
-        >
+        <div key={slot.unit} className="py-2 px-1 text-center">
           <div
             className={`lion-mono text-base sm:text-lg font-medium leading-none ${
               slot.active ? 'text-[#f05a38]' : 'text-[#faf6ef]'
@@ -381,19 +801,19 @@ export const ShowCountdownTelemetry: React.FC<ShowCountdownTelemetryProps> = ({ 
 };
 
 export const DiscographySkeleton: React.FC = () => (
-  <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-start">
-    <DoubleBezel className="lg:col-span-5" coreClassName="p-7 sm:p-9 space-y-6">
-      <div className="lion-skeleton aspect-square w-4/5 rounded-2xl" />
+  <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-start pt-4">
+    <div className="lg:col-span-5 space-y-6">
+      <div className="lion-skeleton aspect-square w-64 rounded-xl" />
       <div className="space-y-3">
-        <div className="lion-skeleton h-3 w-32" />
-        <div className="lion-skeleton h-8 w-3/4" />
+        <div className="lion-skeleton h-3 w-36" />
+        <div className="lion-skeleton h-9 w-3/4" />
         <div className="lion-skeleton h-4 w-full" />
         <div className="lion-skeleton h-4 w-2/3" />
       </div>
       <div className="lion-skeleton h-12 w-48 rounded-full" />
-    </DoubleBezel>
-    <DoubleBezel className="lg:col-span-7" coreClassName="p-6 sm:p-9 space-y-6">
-      <div className="flex items-center justify-between gap-4 pb-5 border-b border-[rgba(250,246,239,0.07)]">
+    </div>
+    <div className="lg:col-span-7 space-y-6 border-t lg:border-t-0 lg:border-l border-[rgba(14,13,12,0.14)] pt-6 lg:pt-0 lg:pl-10">
+      <div className="flex items-center justify-between gap-4 pb-5 border-b border-[rgba(14,13,12,0.12)]">
         <div className="space-y-2 flex-1">
           <div className="lion-skeleton h-3 w-28" />
           <div className="lion-skeleton h-7 w-2/3" />
@@ -411,6 +831,6 @@ export const DiscographySkeleton: React.FC = () => (
           </div>
         ))}
       </div>
-    </DoubleBezel>
+    </div>
   </div>
 );
