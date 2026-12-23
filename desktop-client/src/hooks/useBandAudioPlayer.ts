@@ -24,7 +24,10 @@ export interface BandAudioPlayerState {
   sampleFrequencyBins: (binCount: number, phase: number) => Float32Array;
 }
 
-export function useBandAudioPlayer(initialAlbum: BandAlbum | null): BandAudioPlayerState {
+export function useBandAudioPlayer(
+  initialAlbum: BandAlbum | null,
+  allAlbums?: BandAlbum[]
+): BandAudioPlayerState {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -47,13 +50,40 @@ export function useBandAudioPlayer(initialAlbum: BandAlbum | null): BandAudioPla
   activeAlbumRef.current = activeAlbum;
   activeTrackIndexRef.current = activeTrackIndex;
 
-  // Sync initial album once loaded from Supabase
+  // Sync initial album once loaded and keep active album metadata/tracks updated in real time
   useEffect(() => {
-    if (!activeAlbum && initialAlbum) {
-      setActiveAlbum(initialAlbum);
-      setActiveTrackIndex(0);
+    if (!activeAlbum) {
+      if (initialAlbum) {
+        setActiveAlbum(initialAlbum);
+        setActiveTrackIndex(0);
+      }
+      return;
     }
-  }, [initialAlbum, activeAlbum]);
+
+    if (!allAlbums) return;
+    const matched = allAlbums.find((album) => album.id === activeAlbum.id);
+    if (!matched) {
+      const nextFallback = initialAlbum || allAlbums[0] || null;
+      if (!nextFallback && audioRef.current) {
+        audioRef.current.pause();
+        setIsPlaying(false);
+      }
+      setActiveAlbum(nextFallback);
+      setActiveTrackIndex(0);
+      return;
+    }
+
+    if (JSON.stringify(matched) !== JSON.stringify(activeAlbum)) {
+      const currentTrackId = activeAlbum.tracks[activeTrackIndex]?.id;
+      setActiveAlbum(matched);
+      if (currentTrackId && matched.tracks.length > 0) {
+        const preservedIdx = matched.tracks.findIndex((t) => t.id === currentTrackId);
+        setActiveTrackIndex(
+          preservedIdx >= 0 ? preservedIdx : Math.min(activeTrackIndex, matched.tracks.length - 1)
+        );
+      }
+    }
+  }, [initialAlbum, allAlbums, activeAlbum, activeTrackIndex]);
 
   const activeTrack: BandTrack | null =
     activeAlbum && activeAlbum.tracks.length > 0

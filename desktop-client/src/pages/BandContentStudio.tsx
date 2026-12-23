@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Disc3,
@@ -36,6 +36,7 @@ import {
 } from '../utils/webAudioOptimizer';
 import {
   BAND_CMS_SQL_MIGRATION,
+  broadcastBandHubSnapshot,
   cleanTrackTitleFromFilename,
   createBandAlbum,
   createBandEvent,
@@ -179,12 +180,43 @@ export default function BandContentStudio() {
   const [savingProfile, setSavingProfile] = useState(false);
   const [uploadingHeroAsset, setUploadingHeroAsset] = useState<string | null>(null);
 
+  const hasHydratedRef = useRef(false);
+  const profileRef = useRef<BandProfile>(profile);
+  const persistedProfileRef = useRef<BandProfile | null>(null);
+  profileRef.current = profile;
+
   const selectedAlbum = albums.find((a) => a.id === selectedAlbumId) || null;
+
+  const emitRealtimeSnapshot = useCallback(
+    (overrideProfile?: BandProfile) => {
+      if (!hasHydratedRef.current) return;
+      const snapshotProfile = overrideProfile || persistedProfileRef.current;
+      if (!snapshotProfile) return;
+      persistedProfileRef.current = snapshotProfile;
+      broadcastBandHubSnapshot({
+        profile: snapshotProfile,
+        albums,
+        videos,
+        photos,
+        events,
+        missingTables,
+      });
+    },
+    [albums, videos, photos, events, missingTables]
+  );
+
+  // Sync persisted collection changes (albums, tracks, videos, photos, tour events) in real time
+  useEffect(() => {
+    if (!hasHydratedRef.current || !persistedProfileRef.current) return;
+    emitRealtimeSnapshot();
+  }, [albums, videos, photos, events, missingTables, emitRealtimeSnapshot]);
 
   const hydrate = useCallback(async () => {
     setLoading(true);
     try {
       const data = await loadBandHubData();
+      hasHydratedRef.current = true;
+      persistedProfileRef.current = data.profile;
       setProfile(data.profile);
       setAlbums(data.albums);
       setVideos(data.videos);
@@ -195,6 +227,7 @@ export default function BandContentStudio() {
         if (prev && data.albums.some((a) => a.id === prev)) return prev;
         return data.albums[0]?.id ?? null;
       });
+      broadcastBandHubSnapshot(data);
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Error al conectar con Supabase');
     } finally {
@@ -771,12 +804,17 @@ export default function BandContentStudio() {
     setUploadingHeroAsset(kind === 'image' ? 'Subiendo fondo Hero...' : 'Subiendo video Hero...');
     try {
       const { publicUrl } = await uploadBandMedia(file, 'hero');
-      setProfile((prev) =>
+      const nextProfile: BandProfile =
         kind === 'image'
-          ? { ...prev, hero_image_url: publicUrl }
-          : { ...prev, hero_video_url: publicUrl }
+          ? { ...profileRef.current, hero_image_url: publicUrl }
+          : { ...profileRef.current, hero_video_url: publicUrl };
+      setProfile(nextProfile);
+      await saveBandProfile(nextProfile);
+      emitRealtimeSnapshot(nextProfile);
+      notify(
+        'ok',
+        `${kind === 'image' ? 'Imagen' : 'Video'} de portada publicado al instante en /lanacion_delleon_web.`
       );
-      notify('ok', `${kind === 'image' ? 'Imagen' : 'Video'} de portada subido. Recuerda Guardar Cambios.`);
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Error subiendo archivo');
     } finally {
@@ -789,6 +827,7 @@ export default function BandContentStudio() {
     setSavingProfile(true);
     try {
       await saveBandProfile(profile);
+      emitRealtimeSnapshot(profile);
       notify('ok', 'Identidad y portada de La Nación del León actualizadas en vivo.');
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Error guardando identidad');
@@ -1070,6 +1109,7 @@ export default function BandContentStudio() {
                             setProfile(updated);
                             try {
                               await saveBandProfile(updated);
+                              emitRealtimeSnapshot(updated);
                               notify('ok', `"${selectedAlbum.title}" ahora es el álbum destacado del Hero.`);
                             } catch (err) {
                               notify('err', err instanceof Error ? err.message : 'Error destacando álbum');

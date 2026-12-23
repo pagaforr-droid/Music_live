@@ -196,7 +196,22 @@ CREATE POLICY "Auth upload band-media" ON storage.objects FOR INSERT TO authenti
 DROP POLICY IF EXISTS "Auth update band-media" ON storage.objects;
 CREATE POLICY "Auth update band-media" ON storage.objects FOR UPDATE TO authenticated USING (bucket_id = 'band-media');
 DROP POLICY IF EXISTS "Auth delete band-media" ON storage.objects;
-CREATE POLICY "Auth delete band-media" ON storage.objects FOR DELETE TO authenticated USING (bucket_id = 'band-media');`;
+CREATE POLICY "Auth delete band-media" ON storage.objects FOR DELETE TO authenticated USING (bucket_id = 'band-media');
+
+-- Habilitar Supabase Realtime instantáneo en todas las tablas del CMS
+DO $$
+DECLARE
+  tbl text;
+BEGIN
+  FOREACH tbl IN ARRAY ARRAY['band_site_profiles', 'albums', 'tracks', 'band_videos', 'band_photos', 'band_events']
+  LOOP
+    BEGIN
+      EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', tbl);
+    EXCEPTION WHEN duplicate_object OR undefined_object THEN
+      NULL;
+    END;
+  END LOOP;
+END $$;`;
 
 function isMissingTableError(error: { code?: string; message?: string } | null): boolean {
   if (!error) return false;
@@ -625,7 +640,20 @@ export async function loadBandHubData(): Promise<BandHubPayload> {
     events = eventsData as BandEvent[];
   }
 
-  return { profile, albums, videos, photos, events, missingTables };
+  const payload: BandHubPayload = { profile, albums, videos, photos, events, missingTables };
+  const hasTransientQueryError = Boolean(
+    (profileErr && !isMissingTableError(profileErr)) ||
+      (albumsErr && !isMissingTableError(albumsErr)) ||
+      (videosErr && !isMissingTableError(videosErr)) ||
+      (photosErr && !isMissingTableError(photosErr)) ||
+      (eventsErr && !isMissingTableError(eventsErr))
+  );
+
+  if (!hasTransientQueryError) {
+    writeCachedBandHubSnapshot(payload);
+  }
+
+  return payload;
 }
 
 // ============================================================================
@@ -927,4 +955,181 @@ export async function createBandEvent(input: {
 export async function deleteBandEvent(id: string): Promise<void> {
   const { error } = await supabase.from('band_events').delete().eq('id', id);
   if (error) throw new Error(error.message);
+}
+
+// ============================================================================
+// INSTANT SNAPSHOT CACHE & REALTIME SYNC (LOCAL + CROSS-DEVICE)
+// ============================================================================
+export const BAND_HUB_CACHE_KEY = `tandao_band_hub_snapshot_v1:${BAND_SLUG}`;
+export const BAND_HUB_SYNC_CHANNEL = 'tandao_lanacion_band_hub_sync';
+
+const REALTIME_TABLES = [
+  'band_site_profiles',
+  'albums',
+  'tracks',
+  'band_videos',
+  'band_photos',
+  'band_events',
+] as const;
+
+function normalizeBandHubPayload(raw: unknown): BandHubPayload | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Record<string, unknown>;
+  const profile = candidate.profile as Record<string, unknown> | undefined;
+  if (!profile || typeof profile !== 'object' || typeof profile.band_slug !== 'string') {
+    return null;
+  }
+  if (
+    !Array.isArray(candidate.albums) ||
+    !Array.isArray(candidate.videos) ||
+    !Array.isArray(candidate.photos) ||
+    !Array.isArray(candidate.events)
+  ) {
+    return null;
+  }
+  return {
+    profile: candidate.profile as BandProfile,
+    albums: candidate.albums as BandAlbum[],
+    videos: candidate.videos as BandVideo[],
+    photos: candidate.photos as BandPhoto[],
+    events: candidate.events as BandEvent[],
+    missingTables: Array.isArray(candidate.missingTables)
+      ? (candidate.missingTables as string[])
+      : [],
+  };
+}
+
+function parseBandHubSnapshot(raw: string | null): BandHubPayload | null {
+  if (!raw) return null;
+  try {
+    return normalizeBandHubPayload(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function readCachedBandHubSnapshot(): BandHubPayload | null {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+    return null;
+  }
+  try {
+    return parseBandHubSnapshot(window.localStorage.getItem(BAND_HUB_CACHE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedBandHubSnapshot(payload: BandHubPayload): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+    return;
+  }
+  try {
+    window.localStorage.setItem(BAND_HUB_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota or private-mode failures cleanly
+  }
+}
+
+export function broadcastBandHubSnapshot(payload: BandHubPayload): void {
+  writeCachedBandHubSnapshot(payload);
+  if (typeof BroadcastChannel === 'undefined') return;
+  try {
+    const channel = new BroadcastChannel(BAND_HUB_SYNC_CHANNEL);
+    channel.postMessage({
+      type: 'BAND_HUB_UPDATED',
+      payload,
+      sentAt: Date.now(),
+    });
+    channel.close();
+  } catch {
+    // Non-blocking in restricted WebViews
+  }
+}
+
+export function createBandHubSignature(
+  payload: Pick<BandHubPayload, 'profile' | 'albums' | 'videos' | 'photos' | 'events'>
+): string {
+  return JSON.stringify({
+    profile: payload.profile,
+    albums: payload.albums,
+    videos: payload.videos,
+    photos: payload.photos,
+    events: payload.events,
+  });
+}
+
+export function subscribeBandHubRealtime(handlers: {
+  onSnapshot: (payload: BandHubPayload) => void;
+  onRemoteChange: () => void;
+}): () => void {
+  let bc: BroadcastChannel | null = null;
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      bc = new BroadcastChannel(BAND_HUB_SYNC_CHANNEL);
+      bc.onmessage = (event: MessageEvent) => {
+        const msg = event.data as { type?: string; payload?: unknown } | null;
+        if (msg?.type === 'BAND_HUB_UPDATED') {
+          const parsed = normalizeBandHubPayload(msg.payload);
+          if (parsed) handlers.onSnapshot(parsed);
+        }
+      };
+    } catch {
+      bc = null;
+    }
+  }
+
+  const handleStorage = (event: StorageEvent) => {
+    if (event.key !== BAND_HUB_CACHE_KEY) return;
+    const parsed = parseBandHubSnapshot(event.newValue);
+    if (parsed) handlers.onSnapshot(parsed);
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', handleStorage);
+  }
+
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleRemoteRefresh = () => {
+    if (refreshTimer !== null) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      handlers.onRemoteChange();
+    }, 140);
+  };
+
+  let realtimeChannel: ReturnType<typeof supabase.channel> | null = null;
+  if (typeof supabase?.channel === 'function') {
+    try {
+      let channelBuilder = supabase.channel(`lanacion-public-realtime:${BAND_SLUG}`);
+      for (const table of REALTIME_TABLES) {
+        channelBuilder = channelBuilder.on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table },
+          scheduleRemoteRefresh
+        );
+      }
+      realtimeChannel = channelBuilder.subscribe();
+    } catch {
+      realtimeChannel = null;
+    }
+  }
+
+  return () => {
+    if (bc) {
+      try {
+        bc.close();
+      } catch {
+        // Ignore close error
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('storage', handleStorage);
+    }
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer);
+    }
+    if (realtimeChannel && typeof supabase?.removeChannel === 'function') {
+      void supabase.removeChannel(realtimeChannel);
+    }
+  };
 }

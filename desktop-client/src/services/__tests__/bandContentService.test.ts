@@ -1,14 +1,23 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  BAND_HUB_CACHE_KEY,
+  BAND_HUB_SYNC_CHANNEL,
+  broadcastBandHubSnapshot,
   cleanTrackTitleFromFilename,
+  createBandHubSignature,
+  DEFAULT_BAND_PROFILE,
   detectVideoSourceType,
   extractVimeoId,
   extractYouTubeId,
   formatSecondsToMMSS,
   getAutoVideoThumbnail,
   getEmbedVideoUrl,
+  readCachedBandHubSnapshot,
   sanitizeFileName,
+  subscribeBandHubRealtime,
+  writeCachedBandHubSnapshot,
 } from '../bandContentService';
+import type { BandHubPayload } from '../../types/bandContent';
 import { formatBytes, isLosslessOrHeavyAudio } from '../../utils/webAudioOptimizer';
 
 describe('bandContentService media helpers', () => {
@@ -72,5 +81,125 @@ describe('bandContentService media helpers', () => {
     expect(formatBytes(0)).toBe('0 B');
     expect(formatBytes(512 * 1024)).toBe('512 KB');
     expect(formatBytes(72.4 * 1024 * 1024)).toBe('72.4 MB');
+  });
+});
+
+describe('bandContentService snapshot cache & realtime sync', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const makePayload = (heroImageUrl = 'https://cdn.example.com/hero-live.jpg'): BandHubPayload => ({
+    profile: {
+      ...DEFAULT_BAND_PROFILE,
+      hero_image_url: heroImageUrl,
+    },
+    albums: [],
+    videos: [],
+    photos: [],
+    events: [],
+    missingTables: [],
+  });
+
+  it('round-trips BandHubPayload through localStorage and ignores malformed data cleanly', () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+      },
+    });
+
+    const sample = makePayload('https://cdn.example.com/stage-custom.jpg');
+    writeCachedBandHubSnapshot(sample);
+    const cached = readCachedBandHubSnapshot();
+
+    expect(cached).not.toBeNull();
+    expect(cached?.profile.hero_image_url).toBe('https://cdn.example.com/stage-custom.jpg');
+
+    store.set(BAND_HUB_CACHE_KEY, '{broken json');
+    expect(readCachedBandHubSnapshot()).toBeNull();
+
+    store.set(BAND_HUB_CACHE_KEY, JSON.stringify({ profile: { band_slug: 'x' } }));
+    expect(readCachedBandHubSnapshot()).toBeNull();
+  });
+
+  it('detects changes reliably with createBandHubSignature while ignoring missingTables', () => {
+    const base = makePayload('https://cdn.example.com/a.jpg');
+    const sameDifferentMissing: BandHubPayload = { ...base, missingTables: ['band_events'] };
+    const updatedHero = makePayload('https://cdn.example.com/b.jpg');
+
+    expect(createBandHubSignature(base)).toBe(createBandHubSignature(sameDifferentMissing));
+    expect(createBandHubSignature(base)).not.toBe(createBandHubSignature(updatedHero));
+  });
+
+  it('broadcasts updates and receives them synchronously via BroadcastChannel & storage events', () => {
+    const store = new Map<string, string>();
+    const listeners = new Map<string, Set<(event: unknown) => void>>();
+    const channels = new Set<{ name: string; onmessage: ((ev: MessageEvent) => void) | null }>();
+
+    class MockBroadcastChannel {
+      name: string;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(name: string) {
+        this.name = name;
+        channels.add(this);
+      }
+      postMessage(data: unknown) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name && ch.onmessage) {
+            ch.onmessage({ data } as MessageEvent);
+          }
+        }
+      }
+      close() {
+        channels.delete(this);
+      }
+    }
+
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+      },
+      addEventListener: (type: string, cb: (event: unknown) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)?.add(cb);
+      },
+      removeEventListener: (type: string, cb: (event: unknown) => void) => {
+        listeners.get(type)?.delete(cb);
+      },
+    });
+
+    const received: BandHubPayload[] = [];
+    const unsubscribe = subscribeBandHubRealtime({
+      onSnapshot: (payload) => received.push(payload),
+      onRemoteChange: () => {},
+    });
+
+    const nextPayload = makePayload('https://cdn.example.com/instant-update.jpg');
+    broadcastBandHubSnapshot(nextPayload);
+
+    expect(received).toHaveLength(1);
+    expect(received[0].profile.hero_image_url).toBe('https://cdn.example.com/instant-update.jpg');
+    expect(store.has(BAND_HUB_CACHE_KEY)).toBe(true);
+    expect(channels.size).toBe(1);
+    expect(BAND_HUB_SYNC_CHANNEL).toBe('tandao_lanacion_band_hub_sync');
+
+    const storageEventPayload = makePayload('https://cdn.example.com/storage-sync.jpg');
+    for (const cb of listeners.get('storage') ?? []) {
+      cb({ key: BAND_HUB_CACHE_KEY, newValue: JSON.stringify(storageEventPayload) });
+    }
+    expect(received).toHaveLength(2);
+    expect(received[1].profile.hero_image_url).toBe('https://cdn.example.com/storage-sync.jpg');
+
+    unsubscribe();
+    expect(channels.size).toBe(0);
+    expect(listeners.get('storage')?.size ?? 0).toBe(0);
   });
 });

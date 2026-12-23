@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AnimatePresence,
@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import {
+  createBandHubSignature,
   DEFAULT_ALBUM_COVER,
   DEFAULT_BAND_PROFILE,
   DEFAULT_HERO_IMAGE,
@@ -39,11 +40,14 @@ import {
   getAutoVideoThumbnail,
   getEmbedVideoUrl,
   loadBandHubData,
+  readCachedBandHubSnapshot,
+  subscribeBandHubRealtime,
 } from '../services/bandContentService';
 import { useBandAudioPlayer } from '../hooks/useBandAudioPlayer';
 import type {
   BandAlbum,
   BandEvent,
+  BandHubPayload,
   BandPhoto,
   BandProfile,
   BandVideo,
@@ -82,6 +86,13 @@ const NAV_ITEMS = [
   { id: 'contacto', href: '#contacto', label: 'Contacto' },
 ] as const;
 
+const PENDING_BAND_PROFILE: BandProfile = {
+  ...DEFAULT_BAND_PROFILE,
+  hero_image_url: '',
+  hero_video_url: '',
+  featured_album_id: '',
+};
+
 function getPhotoMosaicClass(idx: number, total: number): string {
   if (total === 1) return 'md:col-span-12 aspect-[16/9]';
   if (total % 2 === 1 && idx === total - 1) {
@@ -103,12 +114,24 @@ export default function LaNacionDelLeon() {
   const { session } = useAuth();
   const reduceMotion = useReducedMotion();
 
-  const [loading, setLoading] = useState(true);
-  const [profile, setProfile] = useState<BandProfile>(DEFAULT_BAND_PROFILE);
-  const [albums, setAlbums] = useState<BandAlbum[]>([]);
-  const [videos, setVideos] = useState<BandVideo[]>([]);
-  const [photos, setPhotos] = useState<BandPhoto[]>([]);
-  const [events, setEvents] = useState<BandEvent[]>([]);
+  const [initialSnapshot] = useState<BandHubPayload | null>(() => readCachedBandHubSnapshot());
+  const [hasResolvedData, setHasResolvedData] = useState<boolean>(() => initialSnapshot !== null);
+  const [loading, setLoading] = useState<boolean>(() => initialSnapshot === null);
+  const [profile, setProfile] = useState<BandProfile>(
+    () => initialSnapshot?.profile ?? PENDING_BAND_PROFILE
+  );
+  const [albums, setAlbums] = useState<BandAlbum[]>(() => initialSnapshot?.albums ?? []);
+  const [videos, setVideos] = useState<BandVideo[]>(() => initialSnapshot?.videos ?? []);
+  const [photos, setPhotos] = useState<BandPhoto[]>(() => initialSnapshot?.photos ?? []);
+  const [events, setEvents] = useState<BandEvent[]>(() => initialSnapshot?.events ?? []);
+  const [decodedHeroUrl, setDecodedHeroUrl] = useState<string>(
+    () => initialSnapshot?.profile.hero_image_url || ''
+  );
+
+  const lastSignatureRef = useRef<string>(
+    initialSnapshot ? createBandHubSignature(initialSnapshot) : ''
+  );
+  const isFetchingRemoteRef = useRef(false);
 
   // Navigation, Video Vault, Gallery, Lineup & Contact UI state
   const [isScrolled, setIsScrolled] = useState(false);
@@ -181,25 +204,79 @@ export default function LaNacionDelLeon() {
     };
   }, [profile.band_name]);
 
-  // Fetch band data from Supabase
+  // Apply resolved data (from local snapshot, BroadcastChannel, or Supabase) without visual jitter
+  const applyBandPayload = useCallback((data: BandHubPayload) => {
+    setHasResolvedData(true);
+    setLoading(false);
+    const nextSignature = createBandHubSignature(data);
+    if (nextSignature === lastSignatureRef.current) return;
+    lastSignatureRef.current = nextSignature;
+    setProfile(data.profile);
+    setAlbums(data.albums);
+    setVideos(data.videos);
+    setPhotos(data.photos);
+    setEvents(data.events);
+    setPreviewVideoId((prev) =>
+      prev && data.videos.some((video) => video.id === prev) ? prev : null
+    );
+    setLightboxIndex((prev) =>
+      prev !== null && prev >= data.photos.length ? null : prev
+    );
+  }, []);
+
+  // Fetch initial data & subscribe to instant same-browser + Supabase Realtime updates
   useEffect(() => {
     let active = true;
-    loadBandHubData()
-      .then((data) => {
-        if (!active) return;
-        setProfile(data.profile);
-        setAlbums(data.albums);
-        setVideos(data.videos);
-        setPhotos(data.photos);
-        setEvents(data.events);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+
+    const refreshFromRemote = async () => {
+      if (isFetchingRemoteRef.current) return;
+      isFetchingRemoteRef.current = true;
+      try {
+        const data = await loadBandHubData();
+        if (active) applyBandPayload(data);
+      } catch {
+        if (active) {
+          setHasResolvedData(true);
+          setLoading(false);
+        }
+      } finally {
+        isFetchingRemoteRef.current = false;
+      }
+    };
+
+    void refreshFromRemote();
+
+    const unsubscribeRealtime = subscribeBandHubRealtime({
+      onSnapshot: (snapshot) => {
+        if (active) applyBandPayload(snapshot);
+      },
+      onRemoteChange: () => {
+        if (active) void refreshFromRemote();
+      },
+    });
+
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void refreshFromRemote();
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    const pollInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshFromRemote();
+      }
+    }, 12000);
+
     return () => {
       active = false;
+      unsubscribeRealtime();
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.clearInterval(pollInterval);
     };
-  }, []);
+  }, [applyBandPayload]);
 
   // Lock body scroll while fullscreen menu, modal, or lightbox is open
   useEffect(() => {
@@ -268,11 +345,33 @@ export default function LaNacionDelLeon() {
     return albums[0];
   }, [albums, profile.featured_album_id]);
 
-  const player = useBandAudioPlayer(featuredAlbum);
+  const player = useBandAudioPlayer(featuredAlbum, albums);
 
-  const heroImage = profile.hero_image_url || DEFAULT_HERO_IMAGE;
-  const activeCover =
-    player.activeAlbum?.cover_url || featuredAlbum?.cover_url || DEFAULT_ALBUM_COVER;
+  const heroImage = !hasResolvedData ? '' : profile.hero_image_url || DEFAULT_HERO_IMAGE;
+  const activeCover = !hasResolvedData
+    ? ''
+    : player.activeAlbum?.cover_url || featuredAlbum?.cover_url || DEFAULT_ALBUM_COVER;
+
+  // Preload hero image cleanly before painting so cold loads never flash temporary stock photos
+  // and live CMS hero replacements keep showing the previous frame until decoded
+  useEffect(() => {
+    if (!heroImage || decodedHeroUrl === heroImage) return;
+    let active = true;
+    const preload = new Image();
+    preload.decoding = 'async';
+    const commit = () => {
+      if (active) setDecodedHeroUrl(heroImage);
+    };
+    preload.onload = commit;
+    preload.onerror = commit;
+    preload.src = heroImage;
+    if (preload.complete) {
+      commit();
+    }
+    return () => {
+      active = false;
+    };
+  }, [heroImage, decodedHeroUrl]);
   const progressScale = clampUnitProgress(player.currentTime, player.duration);
   const [heroLine1, heroLine2] = splitArenaHeadline(profile.hero_title);
   const bookingMailHref = `mailto:${profile.booking_email}?subject=${encodeURIComponent(
@@ -311,8 +410,9 @@ export default function LaNacionDelLeon() {
     return filteredVideos.find((v) => v.is_featured) || filteredVideos[0];
   }, [filteredVideos, previewVideoId]);
 
-  // Photo gallery filtering (falls back seamlessly to stage archival frames if CMS photos empty)
+  // Photo gallery filtering (never paints temporary placeholders while remote data is loading)
   const displayPhotos = useMemo<BandPhoto[]>(() => {
+    if (!hasResolvedData) return [];
     if (photos.length > 0) return photos;
     return [
       {
@@ -321,7 +421,7 @@ export default function LaNacionDelLeon() {
         title: `${profile.band_name} · Escenario Principal`,
         caption: 'Luz cálida de tungsteno y descarga en directo desde tarima.',
         category: 'En Vivo',
-        image_url: heroImage,
+        image_url: heroImage || DEFAULT_HERO_IMAGE,
         sort_order: 1,
       },
       {
@@ -334,7 +434,7 @@ export default function LaNacionDelLeon() {
         sort_order: 2,
       },
     ];
-  }, [photos, profile.band_slug, profile.band_name, heroImage]);
+  }, [hasResolvedData, photos, profile.band_slug, profile.band_name, heroImage]);
 
   const photoCategories = useMemo(() => {
     const cats = Array.from(
@@ -657,24 +757,31 @@ export default function LaNacionDelLeon() {
               animate={{ scale: 1, opacity: 1 }}
               transition={{ duration: 0.9, ease: EASE_OUT_FLUID }}
               style={{ y: heroBgY, scale: heroBgScale }}
-              className="w-full h-full will-change-transform"
+              className="w-full h-full will-change-transform bg-[#070606]"
             >
-              {profile.hero_video_url ? (
+              {hasResolvedData && profile.hero_video_url ? (
                 <video
+                  key={profile.hero_video_url}
                   src={profile.hero_video_url}
-                  poster={heroImage}
+                  poster={decodedHeroUrl || undefined}
                   autoPlay
                   loop
                   muted
                   playsInline
                   className="w-full h-full object-cover object-center opacity-80"
                 />
-              ) : (
-                <img
-                  src={heroImage}
+              ) : decodedHeroUrl ? (
+                <motion.img
+                  key="hero-stage-photo"
+                  initial={reduceMotion ? false : { opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={{ duration: 0.55, ease: EASE_OUT_FLUID }}
+                  src={decodedHeroUrl}
                   alt={`Escenario en vivo de ${profile.band_name}`}
                   className="w-full h-full object-cover object-[74%_24%] sm:object-[68%_24%]"
                 />
+              ) : (
+                <div className="w-full h-full bg-[#070606]" />
               )}
             </motion.div>
 
@@ -829,15 +936,19 @@ export default function LaNacionDelLeon() {
                       aria-label="Reproducir lanzamiento destacado"
                       className="relative w-14 h-14 rounded-lg overflow-hidden border border-[rgba(250,246,239,0.18)] bg-[#100e0e] shrink-0 group cursor-pointer"
                     >
-                      <img
-                        src={activeCover}
-                        alt={
-                          player.activeAlbum?.title ||
-                          featuredAlbum?.title ||
-                          profile.band_name
-                        }
-                        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                      />
+                      {activeCover ? (
+                        <img
+                          src={activeCover}
+                          alt={
+                            player.activeAlbum?.title ||
+                            featuredAlbum?.title ||
+                            profile.band_name
+                          }
+                          className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                        />
+                      ) : (
+                        <div className="w-full h-full bg-[#181515] animate-pulse" />
+                      )}
                       <span className="absolute inset-0 bg-[#070606]/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                         <Play
                           size={15}
@@ -864,7 +975,7 @@ export default function LaNacionDelLeon() {
                         {player.activeTrack
                           ? player.activeTrack.title
                           : loading
-                            ? 'Sincronizando catálogo...'
+                            ? 'Cargando lanzamiento...'
                             : 'Catálogo listo en /#musica'}
                       </div>
                       <div className="text-xs text-[#969087] truncate">
@@ -1133,14 +1244,18 @@ export default function LaNacionDelLeon() {
               }
             />
 
-            {!stageVideo ? (
+            {!hasResolvedData ? (
+              <div className="rounded-2xl overflow-hidden border border-[rgba(250,246,239,0.1)] aspect-video lg:aspect-[21/9] min-h-[300px] bg-[#100e0e] animate-pulse" />
+            ) : !stageVideo ? (
               <RevealOnScroll>
                 <div className="relative rounded-2xl overflow-hidden border border-[rgba(250,246,239,0.14)] aspect-video lg:aspect-[21/9] min-h-[300px] bg-[#100e0e] flex items-end">
-                  <img
-                    src={heroImage}
-                    alt={`Escenario audiovisual de ${profile.band_name}`}
-                    className="absolute inset-0 w-full h-full object-cover opacity-45"
-                  />
+                  {(decodedHeroUrl || heroImage) && (
+                    <img
+                      src={decodedHeroUrl || heroImage}
+                      alt={`Escenario audiovisual de ${profile.band_name}`}
+                      className="absolute inset-0 w-full h-full object-cover opacity-45"
+                    />
+                  )}
                   <div
                     className="absolute inset-0"
                     style={{
@@ -1372,11 +1487,13 @@ export default function LaNacionDelLeon() {
                 aria-hidden="true"
               >
                 <div className="relative aspect-[16/10] bg-[#070606]">
-                  <img
-                    src={heroImage}
-                    alt=""
-                    className="w-full h-full object-cover opacity-80"
-                  />
+                  {(decodedHeroUrl || heroImage) && (
+                    <img
+                      src={decodedHeroUrl || heroImage}
+                      alt=""
+                      className="w-full h-full object-cover opacity-80"
+                    />
+                  )}
                   <div className="absolute inset-0 bg-gradient-to-t from-[#070606] via-transparent to-transparent" />
                   <span className="absolute top-2.5 left-2.5 lion-tag">
                     {hoveredTourEvent.event_type || 'ARENA'}
@@ -1601,61 +1718,68 @@ export default function LaNacionDelLeon() {
             />
 
             <motion.div layout className="grid grid-cols-1 md:grid-cols-12 gap-5">
-              <AnimatePresence mode="popLayout">
-                {filteredPhotos.map((photo, idx) => (
-                  <motion.div
-                    layout
-                    key={photo.id}
-                    initial={reduceMotion ? false : { opacity: 0, scale: 0.96 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.95 }}
-                    transition={{ duration: 0.34, ease: EASE_OUT_FLUID }}
-                    className={`col-span-1 ${getPhotoMosaicClass(
-                      idx,
-                      filteredPhotos.length
-                    )}`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLightboxDir(1);
-                        setLightboxIndex(idx);
-                      }}
-                      className="relative w-full h-full rounded-2xl overflow-hidden border border-[rgba(250,246,239,0.12)] hover:border-[rgba(240,90,56,0.5)] block group text-left cursor-pointer bg-[#100e10] transition-colors"
+              {!hasResolvedData ? (
+                <>
+                  <div className="col-span-1 md:col-span-7 aspect-[4/3] md:aspect-[16/11] rounded-2xl bg-[#100e10] border border-[rgba(250,246,239,0.08)] animate-pulse" />
+                  <div className="col-span-1 md:col-span-5 aspect-[4/3] md:aspect-[16/15] rounded-2xl bg-[#100e10] border border-[rgba(250,246,239,0.08)] animate-pulse" />
+                </>
+              ) : (
+                <AnimatePresence mode="popLayout">
+                  {filteredPhotos.map((photo, idx) => (
+                    <motion.div
+                      layout
+                      key={photo.id}
+                      initial={reduceMotion ? false : { opacity: 0, scale: 0.96 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={{ opacity: 0, scale: 0.95 }}
+                      transition={{ duration: 0.34, ease: EASE_OUT_FLUID }}
+                      className={`col-span-1 ${getPhotoMosaicClass(
+                        idx,
+                        filteredPhotos.length
+                      )}`}
                     >
-                      <img
-                        src={photo.image_url}
-                        alt={
-                          photo.title ||
-                          `Fotografía ${idx + 1} de ${profile.band_name}`
-                        }
-                        loading="lazy"
-                        className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-105"
-                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLightboxDir(1);
+                          setLightboxIndex(idx);
+                        }}
+                        className="relative w-full h-full rounded-2xl overflow-hidden border border-[rgba(250,246,239,0.12)] hover:border-[rgba(240,90,56,0.5)] block group text-left cursor-pointer bg-[#100e10] transition-colors"
+                      >
+                        <img
+                          src={photo.image_url}
+                          alt={
+                            photo.title ||
+                            `Fotografía ${idx + 1} de ${profile.band_name}`
+                          }
+                          loading="lazy"
+                          className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-105"
+                        />
 
-                      <span className="absolute top-3.5 left-3.5 lion-mono text-[10px] tracking-[0.14em] px-2.5 py-1 rounded-full bg-[#070606]/80 border border-[rgba(250,246,239,0.16)] text-[#e6e0d6]">
-                        35MM // FRM {String(idx + 1).padStart(2, '0')}
-                      </span>
-
-                      <div className="absolute inset-0 bg-gradient-to-t from-[#070606]/95 via-[#070606]/25 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex flex-col justify-end p-6 gap-1.5">
-                        <span className="lion-tag w-fit">
-                          {photo.category || 'En Vivo'}
+                        <span className="absolute top-3.5 left-3.5 lion-mono text-[10px] tracking-[0.14em] px-2.5 py-1 rounded-full bg-[#070606]/80 border border-[rgba(250,246,239,0.16)] text-[#e6e0d6]">
+                          35MM // FRM {String(idx + 1).padStart(2, '0')}
                         </span>
-                        {photo.title && (
-                          <span className="lion-arena-section text-2xl sm:text-3xl text-[#faf6ef]">
-                            {photo.title}
+
+                        <div className="absolute inset-0 bg-gradient-to-t from-[#070606]/95 via-[#070606]/25 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex flex-col justify-end p-6 gap-1.5">
+                          <span className="lion-tag w-fit">
+                            {photo.category || 'En Vivo'}
                           </span>
-                        )}
-                        {photo.caption && (
-                          <span className="text-xs text-[#e6e0d6]/85 line-clamp-2 max-w-lg">
-                            {photo.caption}
-                          </span>
-                        )}
-                      </div>
-                    </button>
-                  </motion.div>
-                ))}
-              </AnimatePresence>
+                          {photo.title && (
+                            <span className="lion-arena-section text-2xl sm:text-3xl text-[#faf6ef]">
+                              {photo.title}
+                            </span>
+                          )}
+                          {photo.caption && (
+                            <span className="text-xs text-[#e6e0d6]/85 line-clamp-2 max-w-lg">
+                              {photo.caption}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    </motion.div>
+                  ))}
+                </AnimatePresence>
+              )}
             </motion.div>
           </div>
         </section>

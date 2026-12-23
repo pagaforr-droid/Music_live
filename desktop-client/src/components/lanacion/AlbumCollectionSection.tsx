@@ -143,7 +143,7 @@ export const AlbumCollectionSection: React.FC<AlbumCollectionSectionProps> = ({
           }
         />
 
-        {loading ? (
+        {loading || (albums.length > 0 && !activeAlbum) ? (
           <DiscographySkeleton />
         ) : !activeAlbum ? (
           /* Editorial Collector Preview when CMS has 0 albums yet */
