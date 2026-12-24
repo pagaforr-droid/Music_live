@@ -1,11 +1,14 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
   ArrowUpRight,
+  ChevronDown,
   Disc3,
   Loader2,
+  Maximize2,
   Pause,
   Play,
+  Radio,
   SkipBack,
   SkipForward,
   Volume2,
@@ -34,6 +37,13 @@ import {
   filterAlbumsByEra,
   formatCatalogNumber,
 } from './lanacionUtils';
+import { SpotifyGlyph } from './SpotifyEmbedStage';
+import type { ExpandedPlayerLaunchTarget } from './BandExpandedPlayerModal';
+import {
+  resolveSpotifyOptionForAlbum,
+  resolveSpotifyOptionForTrack,
+  type SpotifyCatalogOption,
+} from './spotifyUtils';
 
 interface AlbumCollectionSectionProps {
   albums: BandAlbum[];
@@ -44,6 +54,9 @@ interface AlbumCollectionSectionProps {
   socialLinks: Array<{ label: string; url: string }>;
   isAuthenticated: boolean;
   defaultCover: string;
+  spotifyOptions?: SpotifyCatalogOption[];
+  onOpenSpotify?: (option: SpotifyCatalogOption | null) => void;
+  onOpenExpandedPlayer?: (target?: ExpandedPlayerLaunchTarget) => void;
 }
 
 export const AlbumCollectionSection: React.FC<AlbumCollectionSectionProps> = ({
@@ -55,10 +68,36 @@ export const AlbumCollectionSection: React.FC<AlbumCollectionSectionProps> = ({
   socialLinks,
   isAuthenticated,
   defaultCover,
+  spotifyOptions = [],
+  onOpenSpotify,
+  onOpenExpandedPlayer,
 }) => {
   const reduceMotion = useReducedMotion();
   const [selectedEra, setSelectedEra] = useState<string>('TODOS');
   const [showArchiveGrid, setShowArchiveGrid] = useState<boolean>(true);
+  const [openDropdownId, setOpenDropdownId] = useState<string | null>(null);
+  const dropdownContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!openDropdownId) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        dropdownContainerRef.current &&
+        !dropdownContainerRef.current.contains(e.target as Node)
+      ) {
+        setOpenDropdownId(null);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenDropdownId(null);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [openDropdownId]);
 
   const eraFilters = useMemo(() => buildAlbumEraFilters(albums), [albums]);
   const filteredAlbums = useMemo(
@@ -93,7 +132,7 @@ export const AlbumCollectionSection: React.FC<AlbumCollectionSectionProps> = ({
       id="musica"
       className="lion-chapter-paper py-24 lg:py-36 px-4 sm:px-8 border-y border-[rgba(14,13,12,0.12)]"
     >
-      <div className="max-w-[1280px] mx-auto space-y-14">
+      <div ref={dropdownContainerRef} className="max-w-[1280px] mx-auto space-y-14">
         {/* Archival Header + U2-style Era Filters */}
         <EditorialChapterHeader
           tone="paper"
@@ -273,7 +312,7 @@ export const AlbumCollectionSection: React.FC<AlbumCollectionSectionProps> = ({
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                        <div className="flex flex-wrap items-center gap-2.5 pt-1 relative">
                           <button
                             type="button"
                             onClick={() => {
@@ -300,6 +339,123 @@ export const AlbumCollectionSection: React.FC<AlbumCollectionSectionProps> = ({
                                 : 'Escuchar LP'}
                             </span>
                           </button>
+
+                          {/* Desplegable: Audio Web HD / Spotify / Reproductor Completo */}
+                          {(onOpenSpotify || onOpenExpandedPlayer) && (() => {
+                            const menuKey = `card:${album.id}`;
+                            const isMenuOpen = openDropdownId === menuKey;
+                            const albumSpotify = resolveSpotifyOptionForAlbum(spotifyOptions, album);
+                            return (
+                              <div className="relative">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOpenDropdownId((prev) => (prev === menuKey ? null : menuKey))
+                                  }
+                                  aria-expanded={isMenuOpen}
+                                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border text-xs font-medium transition-colors cursor-pointer ${
+                                    isMenuOpen
+                                      ? 'border-[#1DB954] bg-[#1DB954]/12 text-[#0e0d0c]'
+                                      : 'border-[rgba(14,13,12,0.2)] hover:border-[#1DB954] text-[#0e0d0c]'
+                                  }`}
+                                >
+                                  <SpotifyGlyph className="w-3.5 h-3.5 text-[#1DB954]" />
+                                  <span>Escuchar en</span>
+                                  <ChevronDown
+                                    size={12}
+                                    className={`transition-transform duration-200 ${
+                                      isMenuOpen ? 'rotate-180' : ''
+                                    }`}
+                                  />
+                                </button>
+
+                                <AnimatePresence>
+                                  {isMenuOpen && (
+                                    <motion.div
+                                      initial={{ opacity: 1, y: -4 }}
+                                      animate={{ opacity: 1, y: 0 }}
+                                      exit={{ opacity: 0, y: -4 }}
+                                      transition={{ duration: 0.14, ease: EASE_OUT_FLUID }}
+                                      className="absolute left-0 mt-2 w-60 rounded-2xl bg-[#faf6ee] border border-[rgba(14,13,12,0.16)] shadow-2xl overflow-hidden z-40"
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenDropdownId(null);
+                                          if (album.tracks.length > 0) {
+                                            player.playTrack(album, 0);
+                                          } else {
+                                            handleChooseAlbum(album, false);
+                                          }
+                                        }}
+                                        className="w-full px-3.5 py-2.5 flex items-center gap-2.5 text-left text-xs text-[#0e0d0c] hover:bg-[rgba(14,13,12,0.05)] transition-colors cursor-pointer"
+                                      >
+                                        <Radio size={14} className="text-[#b8290e] shrink-0" />
+                                        <div>
+                                          <div className="font-semibold">Audio Directo HD</div>
+                                          <div className="text-[10px] text-[#554f48]">
+                                            Reproducir en el sitio web
+                                          </div>
+                                        </div>
+                                      </button>
+
+                                      {onOpenSpotify && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setOpenDropdownId(null);
+                                            onOpenSpotify(albumSpotify);
+                                          }}
+                                          className="w-full px-3.5 py-2.5 flex items-center gap-2.5 text-left text-xs text-[#0e0d0c] hover:bg-[#1DB954]/12 border-t border-[rgba(14,13,12,0.08)] transition-colors cursor-pointer"
+                                        >
+                                          <SpotifyGlyph className="w-4 h-4 text-[#1DB954] shrink-0" />
+                                          <div>
+                                            <div className="font-semibold">Spotify (Aquí mismo)</div>
+                                            <div className="text-[10px] text-[#554f48] truncate max-w-[175px]">
+                                              {albumSpotify ? albumSpotify.label : 'Abrir reproductor Spotify'}
+                                            </div>
+                                          </div>
+                                        </button>
+                                      )}
+
+                                      {onOpenExpandedPlayer && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setOpenDropdownId(null);
+                                            player.selectAlbum(album, false);
+                                            onOpenExpandedPlayer('now');
+                                          }}
+                                          className="w-full px-3.5 py-2.5 flex items-center gap-2.5 text-left text-xs text-[#0e0d0c] hover:bg-[rgba(14,13,12,0.05)] border-t border-[rgba(14,13,12,0.08)] transition-colors cursor-pointer"
+                                        >
+                                          <Maximize2 size={13} className="text-[#554f48] shrink-0" />
+                                          <div>
+                                            <div className="font-semibold">Reproductor Completo</div>
+                                            <div className="text-[10px] text-[#554f48]">
+                                              Vista vinilo y playlist
+                                            </div>
+                                          </div>
+                                        </button>
+                                      )}
+
+                                      {albumSpotify && (
+                                        <a
+                                          href={albumSpotify.resource.webUrl}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          onClick={() => setOpenDropdownId(null)}
+                                          className="w-full px-3.5 py-2 flex items-center justify-between text-[11px] font-medium text-[#14833b] bg-[#1DB954]/8 hover:bg-[#1DB954]/16 border-t border-[rgba(14,13,12,0.08)] transition-colors"
+                                        >
+                                          <span>Abrir app de Spotify</span>
+                                          <ArrowUpRight size={12} />
+                                        </a>
+                                      )}
+                                    </motion.div>
+                                  )}
+                                </AnimatePresence>
+                              </div>
+                            );
+                          })()}
 
                           <button
                             type="button"
@@ -411,6 +567,101 @@ export const AlbumCollectionSection: React.FC<AlbumCollectionSectionProps> = ({
                             ? 'Pausar álbum'
                             : 'Reproducir álbum'}
                         </LionPillButton>
+
+                        {(onOpenSpotify || onOpenExpandedPlayer) && (() => {
+                          const menuKey = `active:${activeAlbum.id}`;
+                          const isMenuOpen = openDropdownId === menuKey;
+                          const activeSpotifyOpt = resolveSpotifyOptionForAlbum(
+                            spotifyOptions,
+                            activeAlbum
+                          );
+                          return (
+                            <div className="relative">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOpenDropdownId((prev) => (prev === menuKey ? null : menuKey))
+                                }
+                                aria-expanded={isMenuOpen}
+                                className="inline-flex items-center gap-2 min-h-[46px] px-5 rounded-full border border-[rgba(14,13,12,0.28)] hover:border-[#1DB954] bg-[#faf6ee] text-xs font-semibold text-[#0e0d0c] transition-colors cursor-pointer"
+                              >
+                                <SpotifyGlyph className="w-4 h-4 text-[#1DB954]" />
+                                <span>Escuchar en Spotify</span>
+                                <ChevronDown
+                                  size={14}
+                                  className={`transition-transform duration-200 ${
+                                    isMenuOpen ? 'rotate-180' : ''
+                                  }`}
+                                />
+                              </button>
+
+                              <AnimatePresence>
+                                {isMenuOpen && (
+                                  <motion.div
+                                    initial={{ opacity: 1, y: -4 }}
+                                    animate={{ opacity: 1, y: 0 }}
+                                    exit={{ opacity: 0, y: -4 }}
+                                    transition={{ duration: 0.14, ease: EASE_OUT_FLUID }}
+                                    className="absolute left-0 mt-2 w-64 rounded-2xl bg-[#faf6ee] border border-[rgba(14,13,12,0.16)] shadow-2xl overflow-hidden z-40"
+                                  >
+                                    {onOpenSpotify && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenDropdownId(null);
+                                          onOpenSpotify(activeSpotifyOpt);
+                                        }}
+                                        className="w-full px-4 py-3 flex items-center gap-2.5 text-left text-xs text-[#0e0d0c] hover:bg-[#1DB954]/12 transition-colors cursor-pointer"
+                                      >
+                                        <SpotifyGlyph className="w-4 h-4 text-[#1DB954] shrink-0" />
+                                        <div>
+                                          <div className="font-semibold">Reproducir Spotify aquí</div>
+                                          <div className="text-[10px] text-[#554f48] truncate max-w-[185px]">
+                                            {activeSpotifyOpt
+                                              ? activeSpotifyOpt.label
+                                              : 'Abrir reproductor Spotify integrado'}
+                                          </div>
+                                        </div>
+                                      </button>
+                                    )}
+
+                                    {onOpenExpandedPlayer && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenDropdownId(null);
+                                          onOpenExpandedPlayer('now');
+                                        }}
+                                        className="w-full px-4 py-3 flex items-center gap-2.5 text-left text-xs text-[#0e0d0c] hover:bg-[rgba(14,13,12,0.05)] border-t border-[rgba(14,13,12,0.08)] transition-colors cursor-pointer"
+                                      >
+                                        <Maximize2 size={14} className="text-[#b8290e] shrink-0" />
+                                        <div>
+                                          <div className="font-semibold">Abrir Reproductor Moderno</div>
+                                          <div className="text-[10px] text-[#554f48]">
+                                            Vista vinilo, favoritas y playlist
+                                          </div>
+                                        </div>
+                                      </button>
+                                    )}
+
+                                    {activeSpotifyOpt && (
+                                      <a
+                                        href={activeSpotifyOpt.resource.webUrl}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        onClick={() => setOpenDropdownId(null)}
+                                        className="w-full px-4 py-2.5 flex items-center justify-between text-[11px] font-medium text-[#14833b] bg-[#1DB954]/8 hover:bg-[#1DB954]/16 border-t border-[rgba(14,13,12,0.08)] transition-colors"
+                                      >
+                                        <span>Ir a app Spotify</span>
+                                        <ArrowUpRight size={12} />
+                                      </a>
+                                    )}
+                                  </motion.div>
+                                )}
+                              </AnimatePresence>
+                            </div>
+                          );
+                        })()}
 
                         {activeAlbum.buy_link && (
                           <LionPillLink
@@ -667,7 +918,41 @@ export const AlbumCollectionSection: React.FC<AlbumCollectionSectionProps> = ({
                                   </div>
                                 </div>
 
-                                <div className="relative z-10 flex items-center gap-4 shrink-0">
+                                <div className="relative z-10 flex items-center gap-3 sm:gap-4 shrink-0">
+                                  {track.spotify_url && onOpenSpotify && (
+                                    <span
+                                      role="button"
+                                      tabIndex={0}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onOpenSpotify(
+                                          resolveSpotifyOptionForTrack(
+                                            spotifyOptions,
+                                            track,
+                                            activeAlbum
+                                          )
+                                        );
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' || e.key === ' ') {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          onOpenSpotify(
+                                            resolveSpotifyOptionForTrack(
+                                              spotifyOptions,
+                                              track,
+                                              activeAlbum
+                                            )
+                                          );
+                                        }
+                                      }}
+                                      title={`Escuchar "${track.title}" en Spotify`}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#1DB954]/14 hover:bg-[#1DB954] text-[#14833b] hover:text-[#070606] text-[10px] font-semibold transition-colors cursor-pointer"
+                                    >
+                                      <SpotifyGlyph className="w-3 h-3" />
+                                      <span className="hidden sm:inline">Spotify</span>
+                                    </span>
+                                  )}
                                   {isCurrent && player.isPlaying ? (
                                     <EqBars
                                       active

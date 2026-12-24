@@ -57,6 +57,7 @@ export const DEFAULT_BAND_PROFILE: BandProfile = {
   manifesto_body:
     'Nacidos entre amplificadores valvulares, horas de estudio y noches interminables de ruta. Cada canción está diseñada para retumbar en vivo y conectar sin filtros con la manada.',
   spotify_url: '',
+  spotify_playlist_url: '',
   apple_music_url: '',
   youtube_url: '',
   instagram_url: '',
@@ -84,6 +85,7 @@ CREATE TABLE IF NOT EXISTS public.tracks (
   title TEXT NOT NULL,
   duration TEXT DEFAULT '0:00',
   audio_url TEXT DEFAULT '',
+  spotify_url TEXT DEFAULT '',
   track_number INTEGER NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -100,6 +102,7 @@ CREATE TABLE IF NOT EXISTS public.band_site_profiles (
   manifesto_title TEXT NOT NULL DEFAULT 'EL RUGIDO NO SE NEGOCIA',
   manifesto_body TEXT NOT NULL DEFAULT 'Nacidos entre amplificadores valvulares, horas de estudio y noches interminables de ruta.',
   spotify_url TEXT DEFAULT '',
+  spotify_playlist_url TEXT DEFAULT '',
   apple_music_url TEXT DEFAULT '',
   youtube_url TEXT DEFAULT '',
   instagram_url TEXT DEFAULT '',
@@ -198,6 +201,10 @@ CREATE POLICY "Auth update band-media" ON storage.objects FOR UPDATE TO authenti
 DROP POLICY IF EXISTS "Auth delete band-media" ON storage.objects;
 CREATE POLICY "Auth delete band-media" ON storage.objects FOR DELETE TO authenticated USING (bucket_id = 'band-media');
 
+-- Columnas incrementales para enlaces Spotify por pista y playlist oficial (idempotente)
+ALTER TABLE public.tracks ADD COLUMN IF NOT EXISTS spotify_url TEXT DEFAULT '';
+ALTER TABLE public.band_site_profiles ADD COLUMN IF NOT EXISTS spotify_playlist_url TEXT DEFAULT '';
+
 -- Habilitar Supabase Realtime instantáneo en todas las tablas del CMS
 DO $$
 DECLARE
@@ -221,7 +228,23 @@ function isMissingTableError(error: { code?: string; message?: string } | null):
     error.code === 'PGRST205' ||
     msg.includes('could not find the table') ||
     msg.includes('does not exist') ||
-    msg.includes('relation') && msg.includes('not exist')
+    (msg.includes('relation') && msg.includes('not exist'))
+  );
+}
+
+function isMissingColumnError(
+  error: { code?: string; message?: string } | null,
+  columnName?: string
+): boolean {
+  if (!error) return false;
+  const msg = (error.message || '').toLowerCase();
+  const colMatch = !columnName || msg.includes(columnName.toLowerCase());
+  return (
+    colMatch &&
+    (error.code === '42703' ||
+      error.code === 'PGRST204' ||
+      msg.includes('could not find the') ||
+      (msg.includes('column') && (msg.includes('does not exist') || msg.includes('schema cache'))))
   );
 }
 
@@ -660,7 +683,7 @@ export async function loadBandHubData(): Promise<BandHubPayload> {
 // CRUD: PROFILE
 // ============================================================================
 export async function saveBandProfile(profile: BandProfile): Promise<void> {
-  const payload = {
+  const basePayload = {
     band_slug: BAND_SLUG,
     band_name: profile.band_name,
     hero_eyebrow: profile.hero_eyebrow,
@@ -681,9 +704,20 @@ export async function saveBandProfile(profile: BandProfile): Promise<void> {
     updated_at: new Date().toISOString(),
   };
 
-  const { error } = await supabase
+  let { error } = await supabase
     .from('band_site_profiles')
-    .upsert(payload, { onConflict: 'band_slug' });
+    .upsert(
+      { ...basePayload, spotify_playlist_url: profile.spotify_playlist_url || '' },
+      { onConflict: 'band_slug' }
+    );
+
+  // Backward-compatible fallback when spotify_playlist_url column has not been migrated yet
+  if (error && isMissingColumnError(error, 'spotify_playlist_url')) {
+    const retry = await supabase
+      .from('band_site_profiles')
+      .upsert(basePayload, { onConflict: 'band_slug' });
+    error = retry.error;
+  }
 
   if (error) {
     throw new Error(
@@ -769,21 +803,33 @@ export async function createBandTrack(input: {
   title: string;
   duration: string;
   audio_url: string;
+  spotify_url?: string;
   track_number: number;
 }): Promise<BandTrack> {
-  const { data, error } = await supabase
-    .from('tracks')
-    .insert([
-      {
-        album_id: input.album_id,
-        title: input.title.trim(),
-        duration: input.duration.trim() || '0:00',
-        audio_url: input.audio_url.trim(),
-        track_number: input.track_number,
-      },
-    ])
-    .select()
-    .single();
+  const row: Record<string, unknown> = {
+    album_id: input.album_id,
+    title: input.title.trim(),
+    duration: input.duration.trim() || '0:00',
+    audio_url: input.audio_url.trim(),
+    track_number: input.track_number,
+  };
+  if (input.spotify_url?.trim()) {
+    row.spotify_url = input.spotify_url.trim();
+  }
+
+  let { data, error } = await supabase.from('tracks').insert([row]).select().single();
+
+  if (error && isMissingColumnError(error, 'spotify_url')) {
+    if (input.spotify_url?.trim()) {
+      throw new Error(
+        'Falta la columna "spotify_url" en la tabla tracks. Ejecuta el script del botón "SQL SUPABASE" para guardar enlaces Spotify por canción.'
+      );
+    }
+    delete row.spotify_url;
+    const retry = await supabase.from('tracks').insert([row]).select().single();
+    data = retry.data;
+    error = retry.error;
+  }
 
   if (error || !data) {
     const msg = error?.message || 'Error al agregar pista';
@@ -799,7 +845,7 @@ export async function createBandTrack(input: {
 
 export async function updateBandTrack(
   id: string,
-  input: Partial<Pick<BandTrack, 'title' | 'duration' | 'audio_url' | 'track_number'>>
+  input: Partial<Pick<BandTrack, 'title' | 'duration' | 'audio_url' | 'spotify_url' | 'track_number'>>
 ): Promise<BandTrack> {
   const { data, error } = await supabase
     .from('tracks')
@@ -808,6 +854,11 @@ export async function updateBandTrack(
     .select()
     .single();
 
+  if (error && isMissingColumnError(error, 'spotify_url')) {
+    throw new Error(
+      'Falta la columna "spotify_url" en la tabla tracks. Ejecuta el script del botón "SQL SUPABASE" para guardar enlaces Spotify por canción.'
+    );
+  }
   if (error || !data) throw new Error(error?.message || 'Error al actualizar pista');
   return data as BandTrack;
 }

@@ -127,9 +127,15 @@ export default function BandContentStudio() {
   const [audioUploadError, setAudioUploadError] = useState<string | null>(null);
   const [autoOptimizeMp3, setAutoOptimizeMp3] = useState<boolean>(true);
   const [isAudioDragOver, setIsAudioDragOver] = useState<boolean>(false);
-  const [manualTrackForm, setManualTrackForm] = useState({ title: '', duration: '', audio_url: '' });
+  const [manualTrackForm, setManualTrackForm] = useState({
+    title: '',
+    duration: '',
+    audio_url: '',
+    spotify_url: '',
+  });
   const [editingTrackId, setEditingTrackId] = useState<string | null>(null);
   const [editingTrackTitle, setEditingTrackTitle] = useState('');
+  const [editingTrackSpotify, setEditingTrackSpotify] = useState('');
   const [previewAudioId, setPreviewAudioId] = useState<string | null>(null);
   const [previewAudioEl, setPreviewAudioEl] = useState<HTMLAudioElement | null>(null);
 
@@ -474,9 +480,9 @@ export default function BandContentStudio() {
       setAudioUploadError('Escribe el título de la canción.');
       return;
     }
-    if (!manualTrackForm.audio_url.trim()) {
+    if (!manualTrackForm.audio_url.trim() && !manualTrackForm.spotify_url.trim()) {
       setAudioUploadError(
-        'Este formulario inferior requiere una URL directa (https://...mp3). Para subir un archivo desde tu PC, usa el recuadro superior de subida.'
+        'Ingresa una URL directa de audio (https://...mp3) o un enlace de Spotify de la canción. Para subir un archivo desde tu PC, usa el recuadro superior.'
       );
       return;
     }
@@ -487,6 +493,7 @@ export default function BandContentStudio() {
         title: manualTrackForm.title,
         duration: manualTrackForm.duration || '0:00',
         audio_url: manualTrackForm.audio_url,
+        spotify_url: manualTrackForm.spotify_url,
         track_number: (selectedAlbum.tracks?.length || 0) + 1,
       });
       setAlbums((prev) =>
@@ -494,7 +501,7 @@ export default function BandContentStudio() {
           a.id === selectedAlbum.id ? { ...a, tracks: [...a.tracks, created] } : a
         )
       );
-      setManualTrackForm({ title: '', duration: '', audio_url: '' });
+      setManualTrackForm({ title: '', duration: '', audio_url: '', spotify_url: '' });
       notify('ok', `Pista "${created.title}" añadida.`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error al agregar pista';
@@ -529,7 +536,14 @@ export default function BandContentStudio() {
       return;
     }
     try {
-      const updated = await updateBandTrack(track.id, { title: editingTrackTitle.trim() });
+      const patch: Partial<Pick<BandTrack, 'title' | 'spotify_url'>> = {
+        title: editingTrackTitle.trim(),
+      };
+      const cleanSpotify = editingTrackSpotify.trim();
+      if (cleanSpotify !== (track.spotify_url || '').trim()) {
+        patch.spotify_url = cleanSpotify;
+      }
+      const updated = await updateBandTrack(track.id, patch);
       setAlbums((prev) =>
         prev.map((alb) =>
           alb.id === track.album_id
@@ -538,7 +552,7 @@ export default function BandContentStudio() {
         )
       );
       setEditingTrackId(null);
-      notify('ok', 'Título de pista actualizado.');
+      notify('ok', 'Pista actualizada.');
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Error actualizando pista');
     }
@@ -1407,7 +1421,7 @@ export default function BandContentStudio() {
                                 </button>
 
                                 {editingTrackId === track.id ? (
-                                  <div className="flex items-center gap-2 flex-1">
+                                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1">
                                     <input
                                       type="text"
                                       value={editingTrackTitle}
@@ -1416,24 +1430,47 @@ export default function BandContentStudio() {
                                         if (e.key === 'Enter') handleRenameTrack(track);
                                         if (e.key === 'Escape') setEditingTrackId(null);
                                       }}
+                                      placeholder="Título"
                                       autoFocus
                                       className="flex-1 bg-[#080706] border border-[#ff5412] px-2.5 py-1 text-sm text-[#f4efe6] outline-none"
+                                    />
+                                    <input
+                                      type="url"
+                                      value={editingTrackSpotify}
+                                      onChange={(e) => setEditingTrackSpotify(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') handleRenameTrack(track);
+                                        if (e.key === 'Escape') setEditingTrackId(null);
+                                      }}
+                                      placeholder="Spotify Track URL (opcional)"
+                                      className="flex-1 bg-[#080706] border border-[#1DB954]/50 focus:border-[#1DB954] px-2.5 py-1 text-xs text-[#f4efe6] outline-none"
                                     />
                                     <button
                                       type="button"
                                       onClick={() => handleRenameTrack(track)}
-                                      className="px-2.5 py-1 bg-[#ff5412] text-[#060505] lion-label text-[11px] cursor-pointer"
+                                      className="px-2.5 py-1 bg-[#ff5412] text-[#060505] lion-label text-[11px] cursor-pointer shrink-0"
                                     >
                                       OK
                                     </button>
                                   </div>
                                 ) : (
                                   <div className="min-w-0 flex-1">
-                                    <div className="text-sm font-semibold text-[#f4efe6] truncate">
-                                      {track.title}
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <span className="text-sm font-semibold text-[#f4efe6] truncate">
+                                        {track.title}
+                                      </span>
+                                      {track.spotify_url && (
+                                        <span className="px-1.5 py-0.5 text-[9px] font-mono uppercase tracking-wider bg-[#1DB954]/15 text-[#1DB954] border border-[#1DB954]/30 shrink-0">
+                                          Spotify
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="text-[11px] text-[#72675d] truncate">
-                                      {track.audio_url ? 'Audio alojado listo para streaming' : 'Sin URL de audio'}
+                                      {track.audio_url
+                                        ? 'Audio alojado listo para streaming'
+                                        : track.spotify_url
+                                          ? 'Enlazada vía Spotify Embed'
+                                          : 'Sin URL de audio'}
                                     </div>
                                   </div>
                                 )}
@@ -1464,9 +1501,10 @@ export default function BandContentStudio() {
                                   onClick={() => {
                                     setEditingTrackId(track.id);
                                     setEditingTrackTitle(track.title);
+                                    setEditingTrackSpotify(track.spotify_url || '');
                                   }}
                                   className="p-1.5 text-[#8e8378] hover:text-[#ffaa3b] cursor-pointer"
-                                  title="Renombrar pista"
+                                  title="Editar título / enlace Spotify"
                                 >
                                   <Edit3 size={14} />
                                 </button>
@@ -1487,7 +1525,7 @@ export default function BandContentStudio() {
                       {/* Optional Manual URL Add Track */}
                       <form onSubmit={handleManualAddTrack} noValidate className="pt-2 space-y-3">
                         <div className="lion-label text-[11px] text-[#8e8378]">
-                          O VINCULAR UNA PISTA EXISTENTE MEDIANTE URL DIRECTA (HTTPS)
+                          O VINCULAR UNA PISTA EXISTENTE MEDIANTE URL DIRECTA (HTTPS) / SPOTIFY
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
                           <input
@@ -1495,13 +1533,13 @@ export default function BandContentStudio() {
                             value={manualTrackForm.title}
                             onChange={(e) => setManualTrackForm((p) => ({ ...p, title: e.target.value }))}
                             placeholder="Título de la canción"
-                            className={`${inputCls} sm:col-span-4`}
+                            className={`${inputCls} sm:col-span-3`}
                           />
                           <input
                             type="text"
                             value={manualTrackForm.duration}
                             onChange={(e) => setManualTrackForm((p) => ({ ...p, duration: e.target.value }))}
-                            placeholder="Duración (ej: 3:45)"
+                            placeholder="3:45"
                             className={`${inputCls} sm:col-span-2`}
                           />
                           <input
@@ -1509,7 +1547,14 @@ export default function BandContentStudio() {
                             value={manualTrackForm.audio_url}
                             onChange={(e) => setManualTrackForm((p) => ({ ...p, audio_url: e.target.value }))}
                             placeholder="https://.../pista.mp3"
-                            className={`${inputCls} sm:col-span-4`}
+                            className={`${inputCls} sm:col-span-3`}
+                          />
+                          <input
+                            type="url"
+                            value={manualTrackForm.spotify_url}
+                            onChange={(e) => setManualTrackForm((p) => ({ ...p, spotify_url: e.target.value }))}
+                            placeholder="Spotify URL (opcional)"
+                            className={`${inputCls} sm:col-span-2`}
                           />
                           <button type="submit" className="lion-btn-wire lion-label text-xs sm:col-span-2 !min-h-[42px] !py-2">
                             <Music size={14} />
@@ -2311,12 +2356,24 @@ export default function BandContentStudio() {
                   <h2 className="lion-display text-3xl text-[#f4efe6]">PLATAFORMAS Y REDES SOCIALES</h2>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                      <label className={labelCls}>SPOTIFY URL</label>
+                      <label className={labelCls}>SPOTIFY URL (PERFIL ARTISTA)</label>
                       <input
                         type="url"
                         value={profile.spotify_url}
                         onChange={(e) => setProfile((p) => ({ ...p, spotify_url: e.target.value }))}
                         placeholder="https://open.spotify.com/artist/..."
+                        className={inputCls}
+                      />
+                    </div>
+                    <div>
+                      <label className={labelCls}>SPOTIFY PLAYLIST OFICIAL URL (OPCIONAL)</label>
+                      <input
+                        type="url"
+                        value={profile.spotify_playlist_url || ''}
+                        onChange={(e) =>
+                          setProfile((p) => ({ ...p, spotify_playlist_url: e.target.value }))
+                        }
+                        placeholder="https://open.spotify.com/playlist/..."
                         className={inputCls}
                       />
                     </div>

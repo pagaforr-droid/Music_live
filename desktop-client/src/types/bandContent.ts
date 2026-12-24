@@ -17,6 +17,7 @@ export interface BandProfile {
   manifesto_title: string;
   manifesto_body: string;
   spotify_url: string;
+  spotify_playlist_url?: string;
   apple_music_url: string;
   youtube_url: string;
   instagram_url: string;
@@ -32,6 +33,7 @@ export interface BandTrack {
   title: string;
   duration: string;
   audio_url: string;
+  spotify_url?: string;
   track_number: number;
   created_at?: string;
 }

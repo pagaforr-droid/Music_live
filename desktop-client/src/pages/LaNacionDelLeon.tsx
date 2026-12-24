@@ -70,6 +70,17 @@ import {
 } from '../components/lanacion/LionPrimitives';
 import { AlbumCollectionSection } from '../components/lanacion/AlbumCollectionSection';
 import {
+  BandExpandedPlayerModal,
+  type ExpandedPlayerLaunchTarget,
+  type ExpandedPlayerTab,
+} from '../components/lanacion/BandExpandedPlayerModal';
+import { BandStagePlayerDock } from '../components/lanacion/BandStagePlayerDock';
+import { SpotifyGlyph } from '../components/lanacion/SpotifyEmbedStage';
+import {
+  buildSpotifyCatalogOptions,
+  type SpotifyCatalogOption,
+} from '../components/lanacion/spotifyUtils';
+import {
   clampUnitProgress,
   formatCatalogNumber,
   parseConcertDateParts,
@@ -133,11 +144,16 @@ export default function LaNacionDelLeon() {
   );
   const isFetchingRemoteRef = useRef(false);
 
-  // Navigation, Video Vault, Gallery, Lineup & Contact UI state
+  // Navigation, Expandable Player, Video Vault, Gallery, Lineup & Contact UI state
   const [isScrolled, setIsScrolled] = useState(false);
   const [activeSection, setActiveSection] = useState<string>('');
-  const [showFloatingPlayer, setShowFloatingPlayer] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [playerSource, setPlayerSource] = useState<'native' | 'spotify'>('native');
+  const [selectedSpotifyKey, setSelectedSpotifyKey] = useState<string>('');
+  const [expandedPlayerOpen, setExpandedPlayerOpen] = useState(false);
+  const [expandedPlayerTab, setExpandedPlayerTab] = useState<ExpandedPlayerTab>('tracks');
+  const [expandedMobileView, setExpandedMobileView] = useState<'now' | 'catalog'>('now');
+  const [isSpotifyDrawerOpen, setIsSpotifyDrawerOpen] = useState(false);
 
   const [videoCategoryFilter, setVideoCategoryFilter] = useState<string>('TODOS');
   const [previewVideoId, setPreviewVideoId] = useState<string | null>(null);
@@ -278,15 +294,15 @@ export default function LaNacionDelLeon() {
     };
   }, [applyBandPayload]);
 
-  // Lock body scroll while fullscreen menu, modal, or lightbox is open
+  // Lock body scroll while fullscreen menu, expanded player, modal, or lightbox is open
   useEffect(() => {
-    if (!mobileMenuOpen && !selectedVideoModal && lightboxIndex === null) return;
+    if (!mobileMenuOpen && !expandedPlayerOpen && !selectedVideoModal && lightboxIndex === null) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
       document.body.style.overflow = prevOverflow;
     };
-  }, [mobileMenuOpen, selectedVideoModal, lightboxIndex]);
+  }, [mobileMenuOpen, expandedPlayerOpen, selectedVideoModal, lightboxIndex]);
 
   // Observe top sentinel for header elevation
   useEffect(() => {
@@ -297,18 +313,6 @@ export default function LaNacionDelLeon() {
       { threshold: 0 }
     );
     observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, []);
-
-  // Observe Hero exit for floating mini-player dock
-  useEffect(() => {
-    const hero = heroRef.current;
-    if (!hero || typeof IntersectionObserver === 'undefined') return;
-    const observer = new IntersectionObserver(
-      (entries) => setShowFloatingPlayer(!entries[0].isIntersecting),
-      { threshold: 0.08 }
-    );
-    observer.observe(hero);
     return () => observer.disconnect();
   }, []);
 
@@ -346,6 +350,51 @@ export default function LaNacionDelLeon() {
   }, [albums, profile.featured_album_id]);
 
   const player = useBandAudioPlayer(featuredAlbum, albums);
+
+  const spotifyOptions = useMemo(
+    () =>
+      buildSpotifyCatalogOptions({
+        profile,
+        albums,
+        activeAlbum: player.activeAlbum || featuredAlbum,
+        activeTrack: player.activeTrack,
+      }),
+    [profile, albums, player.activeAlbum, featuredAlbum, player.activeTrack]
+  );
+
+  useEffect(() => {
+    if (spotifyOptions.length === 0) return;
+    if (!selectedSpotifyKey || !spotifyOptions.some((o) => o.key === selectedSpotifyKey)) {
+      setSelectedSpotifyKey(spotifyOptions[0].key);
+    }
+  }, [spotifyOptions, selectedSpotifyKey]);
+
+  const openExpandedPlayer = useCallback((target: ExpandedPlayerLaunchTarget = 'now') => {
+    setIsSpotifyDrawerOpen(false);
+    if (target === 'now') {
+      setExpandedMobileView('now');
+      setExpandedPlayerTab('tracks');
+    } else {
+      setExpandedMobileView('catalog');
+      setExpandedPlayerTab(target);
+    }
+    setExpandedPlayerOpen(true);
+  }, []);
+
+  const openSpotifyInPlayer = useCallback(
+    (option: SpotifyCatalogOption | null) => {
+      player.pause();
+      if (option) {
+        setSelectedSpotifyKey(option.key);
+      }
+      setPlayerSource('spotify');
+      setExpandedMobileView('catalog');
+      setExpandedPlayerTab('spotify');
+      setIsSpotifyDrawerOpen(false);
+      setExpandedPlayerOpen(true);
+    },
+    [player]
+  );
 
   const heroImage = !hasResolvedData ? '' : profile.hero_image_url || DEFAULT_HERO_IMAGE;
   const activeCover = !hasResolvedData
@@ -989,6 +1038,25 @@ export default function LaNacionDelLeon() {
                   <div className="flex items-center gap-2 shrink-0 self-start sm:self-center">
                     <button
                       type="button"
+                      onClick={() => openExpandedPlayer('now')}
+                      className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[rgba(250,246,239,0.16)] hover:border-[#f05a38] text-[11px] font-medium text-[#e6e0d6] hover:text-[#faf6ef] transition-colors cursor-pointer mr-1"
+                      title="Abrir reproductor moderno completo"
+                    >
+                      <span>Reproductor</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => openSpotifyInPlayer(spotifyOptions[0] || null)}
+                      className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[#1DB954]/40 hover:bg-[#1DB954]/18 text-[11px] font-medium text-[#86efac] transition-colors cursor-pointer mr-1"
+                      title="Reproducir desde Spotify"
+                    >
+                      <SpotifyGlyph className="w-3.5 h-3.5 text-[#1DB954]" />
+                      <span>Spotify</span>
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={player.prevTrack}
                       disabled={!player.activeTrack}
                       aria-label="Pista anterior"
@@ -1193,6 +1261,9 @@ export default function LaNacionDelLeon() {
           socialLinks={socialLinks}
           isAuthenticated={Boolean(session)}
           defaultCover={DEFAULT_ALBUM_COVER}
+          spotifyOptions={spotifyOptions}
+          onOpenSpotify={openSpotifyInPlayer}
+          onOpenExpandedPlayer={openExpandedPlayer}
         />
 
         {/* =====================================================================
@@ -1891,7 +1962,7 @@ export default function LaNacionDelLeon() {
          ===================================================================== */}
       <footer
         id="contacto"
-        className="lion-chapter-dark pt-24 lg:pt-32 pb-16 px-4 sm:px-8"
+        className="lion-chapter-dark pt-24 lg:pt-32 pb-28 sm:pb-32 px-4 sm:px-8"
       >
         <div className="max-w-[1280px] mx-auto space-y-20">
           <RevealOnScroll className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-16 pb-16 border-b border-[rgba(250,246,239,0.12)]">
@@ -2059,124 +2130,44 @@ export default function LaNacionDelLeon() {
       </footer>
 
       {/* =====================================================================
-          PERSISTENT FLOATING MINI-PLAYER
+          PERSISTENT STAGE PLAYER DOCK & EXPANDED REFERENCE PLAYER MODAL
          ===================================================================== */}
-      <AnimatePresence>
-        {showFloatingPlayer &&
-          player.activeTrack &&
-          (player.isPlaying || player.currentTime > 0) && (
-            <motion.div
-              initial={{ y: 96, opacity: 0 }}
-              animate={{ y: 0, opacity: 1 }}
-              exit={{ y: 96, opacity: 0 }}
-              transition={SPRING_UI}
-              className="lion-island-nav fixed bottom-4 inset-x-4 z-40 max-w-[920px] mx-auto rounded-full px-3 sm:px-5 py-2.5"
-            >
-              <div className="flex items-center justify-between gap-4">
-                <a
-                  href="#musica"
-                  className="flex items-center gap-3 min-w-0 group"
-                >
-                  <img
-                    src={
-                      player.activeAlbum?.cover_url || DEFAULT_ALBUM_COVER
-                    }
-                    alt={player.activeAlbum?.title || ''}
-                    className={`w-10 h-10 rounded-full object-cover border border-[rgba(250,246,239,0.2)] shrink-0 ${
-                      player.isPlaying ? 'lion-vinyl-rotor' : ''
-                    }`}
-                  />
-                  <div className="min-w-0">
-                    <div className="text-sm font-medium text-[#faf6ef] truncate group-hover:text-[#f05a38] transition-colors">
-                      {player.activeTrack.title}
-                    </div>
-                    <div className="lion-mono text-[10px] text-[#f05a38] truncate">
-                      {player.activeAlbum?.title}
-                    </div>
-                  </div>
-                </a>
+      <BandStagePlayerDock
+        visible={hasResolvedData}
+        player={player}
+        profile={profile}
+        albums={albums}
+        spotifyOptions={spotifyOptions}
+        selectedSpotifyKey={selectedSpotifyKey}
+        onSelectSpotifyKey={setSelectedSpotifyKey}
+        activeSource={playerSource}
+        onChangeSource={setPlayerSource}
+        isSpotifyDrawerOpen={isSpotifyDrawerOpen}
+        onToggleSpotifyDrawer={(next) =>
+          setIsSpotifyDrawerOpen((prev) => (typeof next === 'boolean' ? next : !prev))
+        }
+        onOpenExpanded={openExpandedPlayer}
+        defaultCover={DEFAULT_ALBUM_COVER}
+        isAuthenticated={Boolean(session)}
+      />
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={player.prevTrack}
-                    aria-label="Anterior"
-                    className="text-[#b7b0a6] hover:text-[#faf6ef] p-1.5 rounded-full transition-colors cursor-pointer"
-                  >
-                    <SkipBack size={14} strokeWidth={ICON_STROKE} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={player.togglePlay}
-                    aria-label={player.isPlaying ? 'Pausar' : 'Reproducir'}
-                    className="w-9 h-9 rounded-full bg-[#c43214] hover:bg-[#d93b1a] text-[#faf6ef] flex items-center justify-center transition-colors cursor-pointer"
-                  >
-                    {player.isPlaying ? (
-                      <Pause
-                        size={14}
-                        strokeWidth={ICON_STROKE}
-                        fill="currentColor"
-                      />
-                    ) : (
-                      <Play
-                        size={14}
-                        strokeWidth={ICON_STROKE}
-                        fill="currentColor"
-                        className="ml-0.5"
-                      />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={player.nextTrack}
-                    aria-label="Siguiente"
-                    className="text-[#b7b0a6] hover:text-[#faf6ef] p-1.5 rounded-full transition-colors cursor-pointer"
-                  >
-                    <SkipForward size={14} strokeWidth={ICON_STROKE} />
-                  </button>
-                </div>
-
-                <div className="hidden md:flex items-center gap-3 flex-1 max-w-xs">
-                  <span className="lion-mono text-[10px] text-[#969087] w-9 text-right">
-                    {formatSecondsToMMSS(player.currentTime)}
-                  </span>
-                  <div className="relative flex-1 flex items-center">
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute inset-x-0 h-1 rounded-full bg-[rgba(250,246,239,0.14)] overflow-hidden"
-                    >
-                      <div
-                        className="h-full bg-[#f05a38]"
-                        style={{
-                          transform: `scaleX(${progressScale})`,
-                          transformOrigin: 'left',
-                        }}
-                      />
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={Math.max(player.duration, 1)}
-                      step={0.5}
-                      value={Math.min(
-                        player.currentTime,
-                        Math.max(player.duration, 1)
-                      )}
-                      onChange={(e) => player.seek(Number(e.target.value))}
-                      className="lion-scrubber relative z-10 w-full !bg-transparent"
-                      aria-label="Barra de progreso"
-                    />
-                  </div>
-                  <span className="lion-mono text-[10px] text-[#969087] w-9">
-                    {player.duration > 0
-                      ? formatSecondsToMMSS(player.duration)
-                      : player.activeTrack.duration}
-                  </span>
-                </div>
-              </div>
-            </motion.div>
-          )}
-      </AnimatePresence>
+      <BandExpandedPlayerModal
+        open={expandedPlayerOpen}
+        onClose={() => setExpandedPlayerOpen(false)}
+        player={player}
+        profile={profile}
+        albums={albums}
+        spotifyOptions={spotifyOptions}
+        selectedSpotifyKey={selectedSpotifyKey}
+        onSelectSpotifyKey={setSelectedSpotifyKey}
+        activeSource={playerSource}
+        onChangeSource={setPlayerSource}
+        activeTab={expandedPlayerTab}
+        onChangeTab={setExpandedPlayerTab}
+        initialMobileView={expandedMobileView}
+        defaultCover={DEFAULT_ALBUM_COVER}
+        isAuthenticated={Boolean(session)}
+      />
 
       {/* =====================================================================
           CINEMA THEATER VIDEO MODAL
